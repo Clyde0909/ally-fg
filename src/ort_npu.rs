@@ -1,0 +1,418 @@
+use libloading::{Library, Symbol};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::ptr;
+
+#[repr(C)]
+struct OrtApiBase {
+    get_api: unsafe extern "system" fn(version: u32) -> *const *const c_void,
+    get_version_string: unsafe extern "system" fn() -> *const c_char,
+}
+
+type OrtStatusPtr = *mut c_void;
+type OrtEnvPtr = *mut c_void;
+type OrtSessionOptionsPtr = *mut c_void;
+type OrtSessionPtr = *mut c_void;
+type OrtMemoryInfoPtr = *mut c_void;
+type OrtValuePtr = *mut c_void;
+type OrtEpDevicePtr = *const c_void;
+
+// Exact 0-based vtable indices verified from official onnxruntime_c_api.h (ORT 1.25)
+const IDX_GET_ERROR_MESSAGE: usize = 2;
+const IDX_CREATE_ENV: usize = 3;
+const IDX_CREATE_SESSION: usize = 7;
+const IDX_RUN: usize = 9;
+const IDX_CREATE_SESSION_OPTIONS: usize = 10;
+const IDX_CREATE_TENSOR_WITH_DATA: usize = 49;
+const IDX_GET_TENSOR_MUTABLE_DATA: usize = 51;
+const IDX_CREATE_CPU_MEMORY_INFO: usize = 69;
+const IDX_RELEASE_ENV: usize = 92;
+const IDX_RELEASE_STATUS: usize = 93;
+const IDX_RELEASE_MEMORY_INFO: usize = 94;
+const IDX_RELEASE_SESSION: usize = 95;
+const IDX_RELEASE_VALUE: usize = 96;
+const IDX_RELEASE_SESSION_OPTIONS: usize = 100;
+const IDX_REGISTER_EP_LIBRARY: usize = 301;
+const IDX_GET_EP_DEVICES: usize = 303;
+const IDX_APPEND_EP_V2: usize = 304;
+const IDX_EP_DEVICE_NAME: usize = 312;
+
+const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: i32 = 1;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub const ENC_W: usize = 384;
+pub const ENC_H: usize = 224;
+pub const FLOW_W: usize = ENC_W / 2; // 192 (native block0 output, 4x less VRAM/CPU!)
+pub const FLOW_H: usize = ENC_H / 2; // 112
+const B0_LOW_W: usize = FLOW_W / 2;  // 96
+const B0_LOW_H: usize = FLOW_H / 2;  // 56
+
+pub struct NpuFlowEngine {
+    _lib: Library,
+    api: *const *const c_void,
+    env: OrtEnvPtr,
+    mem_info: OrtMemoryInfoPtr,
+    sess_enc: OrtSessionPtr,
+    sess_b0: OrtSessionPtr,
+
+    // Reusable buffers (zero per-frame heap allocations!)
+    x_prev: Vec<f32>,      // [1, 3, 224, 384]
+    x_curr: Vec<f32>,      // [1, 3, 224, 384]
+    f_prev: Vec<f32>,      // [1, 4, 224, 384]
+    f_curr: Vec<f32>,      // [1, 4, 224, 384]
+    b0_in: Vec<f32>,       // [1, 15, 112, 192]
+    b0_raw: Vec<f32>,      // [1, 52, 56, 96]
+    pub flow_uv: Vec<f32>, // [112 * 192 * 4] RGBA32F
+    pub mask: Vec<f32>,    // [112 * 192] R32F
+    pub last_scene_cut: bool,
+    pub last_is_static: bool,
+    primed: bool,
+    enc_in_name: CString,
+    enc_out_name: CString,
+    b0_in_name: CString,
+    b0_out_name: CString,
+}
+
+impl NpuFlowEngine {
+    unsafe fn check_api(api: *const *const c_void, status: OrtStatusPtr, ctx: &str) -> Result<(), String> {
+        if status.is_null() {
+            return Ok(());
+        }
+        let get_msg: unsafe extern "system" fn(OrtStatusPtr) -> *const c_char =
+            std::mem::transmute(*api.add(IDX_GET_ERROR_MESSAGE));
+        let rel_status: unsafe extern "system" fn(OrtStatusPtr) =
+            std::mem::transmute(*api.add(IDX_RELEASE_STATUS));
+        let msg = CStr::from_ptr(get_msg(status)).to_string_lossy().into_owned();
+        rel_status(status);
+        Err(format!("{ctx}: {msg}"))
+    }
+
+    pub fn new(
+        ort_dll: &str,
+        vitis_dll: &str,
+        enc_model: &str,
+        b0_model: &str,
+        cache_root: &str,
+    ) -> Result<Self, String> {
+        unsafe {
+            let lib = Library::new(ort_dll).map_err(|e| format!("LoadLibrary({ort_dll}): {e}"))?;
+            let get_base: Symbol<unsafe extern "system" fn() -> *const OrtApiBase> =
+                lib.get(b"OrtGetApiBase\0").map_err(|e| format!("OrtGetApiBase: {e}"))?;
+            let base = &*get_base();
+            let ver = CStr::from_ptr((base.get_version_string)()).to_string_lossy();
+            eprintln!("[NPU] Loaded ONNX Runtime {ver}");
+
+            let api = (base.get_api)(22);
+            if api.is_null() {
+                return Err("OrtGetApiBase()->GetApi(22) returned null".into());
+            }
+
+            let is_v426 = enc_model.contains("rife426");
+            let mut engine = Self {
+                _lib: lib,
+                api,
+                env: ptr::null_mut(),
+                mem_info: ptr::null_mut(),
+                sess_enc: ptr::null_mut(),
+                sess_b0: ptr::null_mut(),
+                x_prev: vec![0.0; 3 * ENC_H * ENC_W],
+                x_curr: vec![0.0; 3 * ENC_H * ENC_W],
+                f_prev: vec![0.0; 4 * ENC_H * ENC_W],
+                f_curr: vec![0.0; 4 * ENC_H * ENC_W],
+                b0_in: vec![0.0; 15 * FLOW_H * FLOW_W],
+                b0_raw: vec![0.0; 52 * B0_LOW_H * B0_LOW_W],
+                flow_uv: vec![0.0; FLOW_H * FLOW_W * 4],
+                mask: vec![0.5; FLOW_H * FLOW_W],
+                last_scene_cut: false,
+                last_is_static: false,
+                primed: false,
+                enc_in_name: CString::new(if is_v426 { "/ifnet/Slice_3_output_0" } else { "/Reshape_11_output_0" }).unwrap(),
+                enc_out_name: CString::new(if is_v426 { "/ifnet/encode/cnn3/ConvTranspose_output_0" } else { "/encode/cnn3/ConvTranspose_output_0" }).unwrap(),
+                b0_in_name: CString::new(if is_v426 { "/ifnet/block0/Resize_output_0" } else { "/block0/Resize_output_0" }).unwrap(),
+                b0_out_name: CString::new(if is_v426 { "/ifnet/block0/lastconv/lastconv.0/ConvTranspose_output_0" } else { "/block0/lastconv/lastconv.0/ConvTranspose_output_0" }).unwrap(),
+            };
+
+            let b0_ch_sz = FLOW_H * FLOW_W;
+            for v in &mut engine.b0_in[14 * b0_ch_sz..15 * b0_ch_sz] {
+                *v = 0.5;
+            }
+
+            // 1. CreateEnv (WARNING level = 2)
+            let create_env: unsafe extern "system" fn(i32, *const c_char, *mut OrtEnvPtr) -> OrtStatusPtr =
+                std::mem::transmute(*api.add(IDX_CREATE_ENV));
+            let log_id = CString::new("npu_fg").unwrap();
+            let st = create_env(2, log_id.as_ptr(), &mut engine.env);
+            Self::check_api(api, st, "CreateEnv")?;
+
+            // 2. Register VitisAIExecutionProvider DLL directly
+            let reg_ep: unsafe extern "system" fn(OrtEnvPtr, *const c_char, *const u16) -> OrtStatusPtr =
+                std::mem::transmute(*api.add(IDX_REGISTER_EP_LIBRARY));
+            let ep_reg_name = CString::new("VitisAIExecutionProvider").unwrap();
+            let vitis_w = to_wide(vitis_dll);
+            let st = reg_ep(engine.env, ep_reg_name.as_ptr(), vitis_w.as_ptr());
+            Self::check_api(api, st, "RegisterExecutionProviderLibrary(VitisAI)")?;
+
+            // 3. Find VitisAIExecutionProvider OrtEpDevice
+            let get_devs: unsafe extern "system" fn(OrtEnvPtr, *mut *const OrtEpDevicePtr, *mut usize) -> OrtStatusPtr =
+                std::mem::transmute(*api.add(IDX_GET_EP_DEVICES));
+            let dev_name_fn: unsafe extern "system" fn(OrtEpDevicePtr) -> *const c_char =
+                std::mem::transmute(*api.add(IDX_EP_DEVICE_NAME));
+
+            let mut devs_ptr: *const OrtEpDevicePtr = ptr::null();
+            let mut num_devs: usize = 0;
+            let st = get_devs(engine.env, &mut devs_ptr, &mut num_devs);
+            Self::check_api(api, st, "GetEpDevices")?;
+            let devs_slice = std::slice::from_raw_parts(devs_ptr, num_devs);
+            let mut npu_dev: OrtEpDevicePtr = ptr::null();
+            for &d in devs_slice {
+                let nm = CStr::from_ptr(dev_name_fn(d)).to_string_lossy();
+                if nm == "VitisAIExecutionProvider" {
+                    npu_dev = d;
+                    break;
+                }
+            }
+            if npu_dev.is_null() {
+                return Err("VitisAIExecutionProvider device not found in GetEpDevices".into());
+            }
+            eprintln!("[NPU] Found AMD XDNA 2 NPU (VitisAIExecutionProvider)!");
+
+            // 4. CreateCpuMemoryInfo
+            let create_mem: unsafe extern "system" fn(i32, i32, *mut OrtMemoryInfoPtr) -> OrtStatusPtr =
+                std::mem::transmute(*api.add(IDX_CREATE_CPU_MEMORY_INFO));
+            let st = create_mem(1, 0, &mut engine.mem_info);
+            Self::check_api(api, st, "CreateCpuMemoryInfo")?;
+
+            // Helper to create an NPU session
+            let env_ptr = engine.env;
+            let create_npu_session = |model_path: &str, cache_sub: &str, cache_key: &str| -> Result<OrtSessionPtr, String> {
+                let create_so: unsafe extern "system" fn(*mut OrtSessionOptionsPtr) -> OrtStatusPtr =
+                    std::mem::transmute(*api.add(IDX_CREATE_SESSION_OPTIONS));
+                let append_v2: unsafe extern "system" fn(
+                    OrtSessionOptionsPtr, OrtEnvPtr, *const OrtEpDevicePtr, usize,
+                    *const *const c_char, *const *const c_char, usize
+                ) -> OrtStatusPtr = std::mem::transmute(*api.add(IDX_APPEND_EP_V2));
+                let create_sess: unsafe extern "system" fn(OrtEnvPtr, *const u16, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
+                    std::mem::transmute(*api.add(IDX_CREATE_SESSION));
+                let rel_so: unsafe extern "system" fn(OrtSessionOptionsPtr) =
+                    std::mem::transmute(*api.add(IDX_RELEASE_SESSION_OPTIONS));
+
+                let mut so: OrtSessionOptionsPtr = ptr::null_mut();
+                Self::check_api(api, create_so(&mut so), "CreateSessionOptions")?;
+
+                let dev_arr = [npu_dev];
+                // Pre-compiled EP Context models embed their own cache key; pass 0 provider options!
+                let r = if model_path.ends_with("_ctx.onnx") {
+                    append_v2(so, env_ptr, dev_arr.as_ptr(), 1, ptr::null(), ptr::null(), 0)
+                } else {
+                    let k1 = CString::new("cache_dir").unwrap();
+                    let k2 = CString::new("cache_key").unwrap();
+                    let v1 = CString::new(format!("{cache_root}\\{cache_sub}")).unwrap();
+                    let v2 = CString::new(cache_key).unwrap();
+                    let keys = [k1.as_ptr(), k2.as_ptr()];
+                    let vals = [v1.as_ptr(), v2.as_ptr()];
+                    append_v2(so, env_ptr, dev_arr.as_ptr(), 1, keys.as_ptr(), vals.as_ptr(), 2)
+                };
+                if !r.is_null() {
+                    rel_so(so);
+                    Self::check_api(api, r, "AppendEP_V2")?;
+                }
+
+                let mut sess: OrtSessionPtr = ptr::null_mut();
+                let mp = to_wide(model_path);
+                let r2 = create_sess(env_ptr, mp.as_ptr(), so, &mut sess);
+                rel_so(so);
+                Self::check_api(api, r2, &format!("CreateSession({model_path})"))?;
+                Ok(sess)
+            };
+
+            engine.sess_enc = create_npu_session(enc_model, "vaip_enc_384", "enc_384_v1")?;
+            engine.sess_b0 = create_npu_session(b0_model, "vaip_b0_384", "b0_384_v1")?;
+            let ver_tag = if is_v426 { "RIFE v4.26" } else { "RIFE v4.25" };
+            eprintln!("[NPU] {ver_tag} 384x224 XDNA 2 NPU sessions ready (encode + block0, native 192x112 flow)!");
+            Ok(engine)
+        }
+    }
+
+    /// Convert ENC_W x ENC_H BGRA8 bytes to planar [1, 3, ENC_H, ENC_W] RGB f32 [0..1]
+    fn bgra_to_planar_rgb(bgra: &[u8], row_pitch: usize, dst: &mut [f32]) {
+        let plane = ENC_H * ENC_W;
+        let (r_plane, rest) = dst.split_at_mut(plane);
+        let (g_plane, b_plane) = rest.split_at_mut(plane);
+        const INV255: f32 = 1.0 / 255.0;
+        for y in 0..ENC_H {
+            let src_row = &bgra[y * row_pitch..y * row_pitch + ENC_W * 4];
+            let dst_off = y * ENC_W;
+            for x in 0..ENC_W {
+                let s = x * 4;
+                b_plane[dst_off + x] = src_row[s] as f32 * INV255;
+                g_plane[dst_off + x] = src_row[s + 1] as f32 * INV255;
+                r_plane[dst_off + x] = src_row[s + 2] as f32 * INV255;
+            }
+        }
+    }
+
+    unsafe fn run_single_raw(api: *const *const c_void, mem_info: OrtMemoryInfoPtr, sess: OrtSessionPtr, in_name: &CStr, out_name: &CStr, data: &mut [f32], shape: &[i64], out_dst: &mut [f32]) -> Result<(), String> {
+        let create_tensor: unsafe extern "system" fn(
+            OrtMemoryInfoPtr, *mut c_void, usize, *const i64, usize, i32, *mut OrtValuePtr
+        ) -> OrtStatusPtr = std::mem::transmute(*api.add(IDX_CREATE_TENSOR_WITH_DATA));
+        let run_fn: unsafe extern "system" fn(
+            OrtSessionPtr, *const c_void, *const *const c_char, *const OrtValuePtr, usize,
+            *const *const c_char, usize, *mut OrtValuePtr
+        ) -> OrtStatusPtr = std::mem::transmute(*api.add(IDX_RUN));
+        let get_data: unsafe extern "system" fn(OrtValuePtr, *mut *mut c_void) -> OrtStatusPtr =
+            std::mem::transmute(*api.add(IDX_GET_TENSOR_MUTABLE_DATA));
+        let rel_val: unsafe extern "system" fn(OrtValuePtr) =
+            std::mem::transmute(*api.add(IDX_RELEASE_VALUE));
+
+        let mut in_val: OrtValuePtr = ptr::null_mut();
+        Self::check_api(
+            api,
+            create_tensor(
+                mem_info,
+                data.as_mut_ptr() as *mut c_void,
+                data.len() * std::mem::size_of::<f32>(),
+                shape.as_ptr(),
+                shape.len(),
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                &mut in_val,
+            ),
+            "CreateTensor",
+        )?;
+
+        let in_names = [in_name.as_ptr()];
+        let out_names = [out_name.as_ptr()];
+        let in_vals = [in_val];
+        let mut out_val: OrtValuePtr = ptr::null_mut();
+        let st = run_fn(sess, ptr::null(), in_names.as_ptr(), in_vals.as_ptr(), 1, out_names.as_ptr(), 1, &mut out_val);
+        rel_val(in_val);
+        Self::check_api(api, st, "Session::Run")?;
+
+        let mut raw_ptr: *mut c_void = ptr::null_mut();
+        Self::check_api(api, get_data(out_val, &mut raw_ptr), "GetTensorMutableData")?;
+        let slice = std::slice::from_raw_parts(raw_ptr as *const f32, out_dst.len());
+        out_dst.copy_from_slice(slice);
+        rel_val(out_val);
+        Ok(())
+    }
+
+    pub fn process_frame(&mut self, bgra: &[u8], row_pitch: usize) -> Result<bool, String> {
+        Self::bgra_to_planar_rgb(bgra, row_pitch, &mut self.x_curr);
+
+        // Fast strided Scene-Cut & Static/Duplicate Detection (~0.02ms CPU):
+        // - mean_diff > 0.22: cutscene / menu cut -> skip warp
+        // - mean_diff < 0.0025: static/duplicate frame -> skip NPU (saves battery & prevents Andromeda DWM false FPS!)
+        if self.primed {
+            let mut sad = 0.0f32;
+            let mut cnt = 0u32;
+            let step = 17;
+            let mut idx = 0;
+            let len = self.x_curr.len();
+            while idx < len {
+                sad += (self.x_curr[idx] - self.x_prev[idx]).abs();
+                cnt += 1;
+                idx += step;
+            }
+            let mean_diff = sad / (cnt.max(1) as f32);
+            self.last_scene_cut = mean_diff > 0.22;
+            self.last_is_static = mean_diff < 0.0008;
+            if self.last_is_static {
+                return Ok(true); // Auto-Idle: skip both NPU passes when screen is truly static!
+            }
+        } else {
+            self.last_scene_cut = false;
+            self.last_is_static = false;
+        }
+
+        // 1. Run rife_encode on XDNA 2 NPU
+        unsafe {
+            Self::run_single_raw(
+                self.api, self.mem_info, self.sess_enc,
+                &self.enc_in_name, &self.enc_out_name,
+                &mut self.x_curr, &[1, 3, ENC_H as i64, ENC_W as i64], &mut self.f_curr,
+            )?;
+        }
+
+        if !self.primed {
+            std::mem::swap(&mut self.x_prev, &mut self.x_curr);
+            std::mem::swap(&mut self.f_prev, &mut self.f_curr);
+            self.primed = true;
+            return Ok(false);
+        }
+
+        // 2. Anti-aliased 2x2 box-average downscale into b0_in [1, 15, 112, 192]
+        let b0_ch_sz = FLOW_H * FLOW_W;
+        let pack_down2_box = |src: &[f32], n_ch: usize, dst: &mut [f32], dst_ch_start: usize| {
+            for c in 0..n_ch {
+                let s_base = c * ENC_H * ENC_W;
+                let d_base = (dst_ch_start + c) * b0_ch_sz;
+                for y in 0..FLOW_H {
+                    let sr0 = s_base + (y * 2) * ENC_W;
+                    let sr1 = sr0 + ENC_W;
+                    let dr = d_base + y * FLOW_W;
+                    for x in 0..FLOW_W {
+                        let sx = x * 2;
+                        dst[dr + x] = 0.25 * (src[sr0 + sx] + src[sr0 + sx + 1] + src[sr1 + sx] + src[sr1 + sx + 1]);
+                    }
+                }
+            }
+        };
+        pack_down2_box(&self.x_prev, 3, &mut self.b0_in, 0);
+        pack_down2_box(&self.x_curr, 3, &mut self.b0_in, 3);
+        pack_down2_box(&self.f_prev, 4, &mut self.b0_in, 6);
+        pack_down2_box(&self.f_curr, 4, &mut self.b0_in, 10);
+
+        // 3. Run rife_block0 on XDNA 2 NPU -> [1, 52, 56, 96]
+        unsafe {
+            Self::run_single_raw(
+                self.api, self.mem_info, self.sess_b0,
+                &self.b0_in_name, &self.b0_out_name,
+                &mut self.b0_in, &[1, 15, FLOW_H as i64, FLOW_W as i64], &mut self.b0_raw,
+            )?;
+        }
+
+        // 4. Fused DepthToSpace(2) (CRD) directly into native 192x112 flow_uv + mask (4x less data!)
+        let hw_low = B0_LOW_H * B0_LOW_W;
+        let inv_w: f32 = 1.0 / (FLOW_W as f32);
+        let inv_h: f32 = 1.0 / (FLOW_H as f32);
+        for y in 0..B0_LOW_H {
+            for x in 0..B0_LOW_W {
+                let src_idx = y * B0_LOW_W + x;
+                for sy in 0..2 {
+                    let oy = y * 2 + sy;
+                    for sx in 0..2 {
+                        let ox = x * 2 + sx;
+                        let sub = sy * 2 + sx;
+                        let oidx = oy * FLOW_W + ox;
+                        let fbase = oidx * 4;
+                        self.flow_uv[fbase]     = self.b0_raw[(0 * 4 + sub) * hw_low + src_idx] * inv_w;
+                        self.flow_uv[fbase + 1] = self.b0_raw[(1 * 4 + sub) * hw_low + src_idx] * inv_h;
+                        self.flow_uv[fbase + 2] = self.b0_raw[(2 * 4 + sub) * hw_low + src_idx] * inv_w;
+                        self.flow_uv[fbase + 3] = self.b0_raw[(3 * 4 + sub) * hw_low + src_idx] * inv_h;
+                        let m_raw = self.b0_raw[(4 * 4 + sub) * hw_low + src_idx].clamp(-10.0, 10.0);
+                        self.mask[oidx] = 1.0 / (1.0 + (-m_raw).exp());
+                    }
+                }
+            }
+        }
+
+        std::mem::swap(&mut self.x_prev, &mut self.x_curr);
+        std::mem::swap(&mut self.f_prev, &mut self.f_curr);
+        Ok(true)
+    }
+}
+
+impl Drop for NpuFlowEngine {
+    fn drop(&mut self) {
+        unsafe {
+            let rel_sess: unsafe extern "system" fn(OrtSessionPtr) = std::mem::transmute(*self.api.add(IDX_RELEASE_SESSION));
+            let rel_mem: unsafe extern "system" fn(OrtMemoryInfoPtr) = std::mem::transmute(*self.api.add(IDX_RELEASE_MEMORY_INFO));
+            let rel_env: unsafe extern "system" fn(OrtEnvPtr) = std::mem::transmute(*self.api.add(IDX_RELEASE_ENV));
+            if !self.sess_enc.is_null() { rel_sess(self.sess_enc); }
+            if !self.sess_b0.is_null() { rel_sess(self.sess_b0); }
+            if !self.mem_info.is_null() { rel_mem(self.mem_info); }
+            if !self.env.is_null() { rel_env(self.env); }
+        }
+    }
+}
