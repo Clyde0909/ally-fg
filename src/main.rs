@@ -43,6 +43,7 @@ const IDM_TRAY_BOOT: usize = 104;
 static LL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static LL_ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static AUTOSTART_STATE: AtomicBool = AtomicBool::new(false);
+static USE_BLOCK1: AtomicBool = AtomicBool::new(true);
 static PENDING_ACTION: AtomicU32 = AtomicU32::new(0); // 1=toggle, 2=2x, 3=3x, 4=quit, 5=split, 6=menu, 7=autostart
 
 unsafe extern "system" fn ll_kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -97,7 +98,7 @@ cbuffer Params : register(b0) {
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
-    int uFlags; // bit1=fg_on, bit2=cas_sharp, bit3=show_graph, bit4=autostart_on
+    int uFlags; // bit0=block1, bit1=fg_on, bit2=cas_sharp, bit3=show_graph, bit4=autostart_on
     float4 uGraph[16]; // 64 recent frametime samples in ms
 };
 
@@ -141,9 +142,10 @@ bool sample_glyph(int g, int cx, int cy) {
 }
 
 int menu_char(int row, int col) {
-    // 7 rows: MODE / SHARP / SPLIT / GRAPH / FPS / AUTO / FG
+    // 8 rows: MODE / FLOW / SHARP / SPLIT / GRAPH / FPS / BOOT / FG
     if (col == 0) return (row == uMenuSel) ? 30 : 11;
     if (col == 1) return 11;
+    int b1 = (uFlags & 1);
     int fg = (uFlags & 2);
     int sh = (uFlags & 4);
     int gr = (uFlags & 8);
@@ -158,42 +160,49 @@ int menu_char(int row, int col) {
         if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
         return 11;
     }
-    if (row == 1) { // SHARP: OFF / ON
+    if (row == 1) { // FLOW : B0 / B1
+        static const int L[7] = {16, 19, 22, 11, 11, 28, 11};
+        if (col < 9) return L[col - 2];
+        if (col == 9) return 13;
+        if (col == 10) return (b1 != 0) ? 1 : 0;
+        return 11;
+    }
+    if (row == 2) { // SHARP: OFF / ON
         static const int L[7] = {24, 31, 12, 32, 23, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (sh != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 2) { // SPLIT: OFF / ON
+    if (row == 3) { // SPLIT: OFF / ON
         static const int L[7] = {24, 23, 19, 18, 25, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uSplit != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 3) { // GRAPH: ON / OFF
+    if (row == 4) { // GRAPH: ON / OFF
         static const int L[7] = {17, 32, 12, 23, 31, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (gr != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 4) { // FPS  : ON / OFF
+    if (row == 5) { // FPS  : ON / OFF
         static const int L[7] = {16, 23, 24, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uShowFps != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 5) { // BOOT : ON / OFF
+    if (row == 6) { // BOOT : ON / OFF
         static const int L[7] = {13, 22, 22, 25, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (au != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 6) { // FG   : ON / OFF
+    if (row == 7) { // FG   : ON / OFF
         static const int L[7] = {16, 17, 11, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
@@ -206,14 +215,14 @@ int menu_char(int row, int col) {
 float3 draw_menu_hud(float3 base, float2 pos) {
     int mx = int(pos.x) - 14;
     int my = int(pos.y) - 52;
-    if (mx < 0 || my < 0 || mx >= 196 || my >= 192) return base;
+    if (mx < 0 || my < 0 || mx >= 196 || my >= 217) return base;
 
-    bool border = (mx == 0 || my == 0 || mx == 195 || my == 191);
+    bool border = (mx == 0 || my == 0 || mx == 195 || my == 216);
     float3 bg = border ? float3(0.28, 0.72, 0.95) : float3(0.03, 0.04, 0.07);
     float3 col = lerp(base, bg, border ? 0.90 : 0.80);
 
     int ry = my - 10;
-    if (ry < 0 || ry >= 175) return col;
+    if (ry < 0 || ry >= 200) return col;
     int row = ry / 25;
     int ly = ry - row * 25;
     if (row == uMenuSel) {
@@ -355,7 +364,7 @@ float4 ps_copy(VSOut i) : SV_TARGET {
     if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
-    if (i.pos.x < 286.0 && i.pos.y < 250.0) {
+    if (i.pos.x < 286.0 && i.pos.y < 275.0) {
         if (uShowFps != 0) { out_col = draw_fps_hud(out_col, i.pos.xy); }
         if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, i.pos.xy); }
         if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, i.pos.xy); }
@@ -448,7 +457,7 @@ float4 ps_warp(VSOut i) : SV_TARGET {
     if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
-    if (i.pos.x < 286.0 && i.pos.y < 250.0) {
+    if (i.pos.x < 286.0 && i.pos.y < 275.0) {
         if (uShowFps != 0) { out_col = draw_fps_hud(out_col, i.pos.xy); }
         if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, i.pos.xy); }
         if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, i.pos.xy); }
@@ -801,8 +810,9 @@ fn main() {
     let base_dir = app_dir();
     let ort_dll = find_ort_dll(&base_dir);
     let vitis_dll = find_vitis_ep_dll(&base_dir);
-    let enc_model = base_dir.join("rife426_encode_384x224_ctx.onnx").to_string_lossy().into_owned();
-    let b0_model = base_dir.join("rife426_block0_384x224_ctx.onnx").to_string_lossy().into_owned();
+    let enc_model = base_dir.join("rife_encode_384x224_ctx.onnx").to_string_lossy().into_owned();
+    let b0_model = base_dir.join("rife_block0_384x224_ctx.onnx").to_string_lossy().into_owned();
+    let b1_model = base_dir.join("rife_block1_384x224_ctx.onnx").to_string_lossy().into_owned();
     let cache_dir = base_dir.to_string_lossy().into_owned();
     eprintln!("[NPU] Auto-discovered VitisAI EP: {vitis_dll}");
 
@@ -814,11 +824,12 @@ fn main() {
             &vitis_dll,
             &enc_model,
             &b0_model,
+            Some(&b1_model),
             &cache_dir,
         );
         let mut npu = match res {
             Ok(e) => {
-                eprintln!("[NPU] Pre-compiled XDNA 2 EP Context (enc+b0 native 192x112) ready in {:.2}s!", t_init.elapsed().as_secs_f64());
+                eprintln!("[NPU] Pre-compiled XDNA 2 EP Context (enc+b0+b1 native 192x112) ready in {:.2}s!", t_init.elapsed().as_secs_f64());
                 let _ = tx_init.send(Ok(()));
                 e
             }
@@ -829,7 +840,7 @@ fn main() {
         };
         while let Ok((frame_id, bgra, mut flow_buf, mut mask_buf)) = rx_in.recv() {
             let t0 = Instant::now();
-            let ready = npu.process_frame(&bgra, ENC_W * 4).unwrap_or(false);
+            let ready = npu.process_frame(&bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)).unwrap_or(false);
             let npu_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if ready && !npu.last_is_static {
                 for (dst, &src) in flow_buf.iter_mut().zip(npu.flow_uv.iter()) {
@@ -1135,11 +1146,11 @@ fn main() {
                 if menu_open {
                     if last_nav_t.elapsed() > Duration::from_millis(180) {
                         if up {
-                            menu_sel = (menu_sel + 6) % 7;
+                            menu_sel = (menu_sel + 7) % 8;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if down {
-                            menu_sel = (menu_sel + 1) % 7;
+                            menu_sel = (menu_sel + 1) % 8;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if left || right || btn_a {
@@ -1147,15 +1158,20 @@ fn main() {
                             pulse_rumble(&mut rumble_until, 22000);
                             match menu_sel {
                                 0 => { mode_idx = if left { (mode_idx + 4) % 5 } else { (mode_idx + 1) % 5 }; }
-                                1 => { cas_sharp = !cas_sharp; }
-                                2 => { split_mode = !split_mode; }
-                                3 => { show_graph = !show_graph; }
-                                4 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
-                                5 => {
+                                1 => {
+                                    let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
+                                    USE_BLOCK1.store(nxt, Ordering::Relaxed);
+                                    eprintln!("[NPU-FG] Flow={}", if nxt { "B0+B1" } else { "B0" });
+                                }
+                                2 => { cas_sharp = !cas_sharp; }
+                                3 => { split_mode = !split_mode; }
+                                4 => { show_graph = !show_graph; }
+                                5 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
+                                6 => {
                                     autostart_on = set_autostart(!autostart_on);
                                     AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
                                 }
-                                6 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
+                                7 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
                             save_cfg(mode_idx, cas_sharp, show_graph, show_fps);
@@ -1467,7 +1483,8 @@ fn main() {
                 warmup_frames -= 1;
             } else if !is_adaptive && has_uploaded_flow {
                 // Fixed 2X / 3X Mode
-                let cur_flags = (if active { 2 } else { 0 })
+                let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
+                    | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });
@@ -1572,7 +1589,8 @@ fn main() {
                 // Exact fractional phase [0.0 .. 1.0] between t0 and t1!
                 let alpha = (now.duration_since(pair_start).as_secs_f64() / ema_dt_s).clamp(0.0, 1.0) as f32;
                 let mode = if !active || is_idle_static || last_scene_cut || !flow_fresh || alpha >= 0.96 { 1 } else { 0 };
-                let cur_flags = (if active { 2 } else { 0 })
+                let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
+                    | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });

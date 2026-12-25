@@ -56,6 +56,7 @@ pub struct NpuFlowEngine {
     mem_info: OrtMemoryInfoPtr,
     sess_enc: OrtSessionPtr,
     sess_b0: OrtSessionPtr,
+    sess_b1: OrtSessionPtr,
 
     // Reusable buffers (zero per-frame heap allocations!)
     x_prev: Vec<f32>,      // [1, 3, 224, 384]
@@ -64,15 +65,21 @@ pub struct NpuFlowEngine {
     f_curr: Vec<f32>,      // [1, 4, 224, 384]
     b0_in: Vec<f32>,       // [1, 15, 112, 192]
     b0_raw: Vec<f32>,      // [1, 52, 56, 96]
+    b0_d2s: Vec<f32>,      // [13, 112, 192]
+    b1_in: Vec<f32>,       // [1, 28, 224, 384]
+    b1_raw: Vec<f32>,      // [1, 52, 112, 192]
     pub flow_uv: Vec<f32>, // [112 * 192 * 4] RGBA32F
     pub mask: Vec<f32>,    // [112 * 192] R32F
     pub last_scene_cut: bool,
     pub last_is_static: bool,
+    pub has_b1: bool,
     primed: bool,
     enc_in_name: CString,
     enc_out_name: CString,
     b0_in_name: CString,
     b0_out_name: CString,
+    b1_in_name: CString,
+    b1_out_name: CString,
 }
 
 impl NpuFlowEngine {
@@ -94,6 +101,7 @@ impl NpuFlowEngine {
         vitis_dll: &str,
         enc_model: &str,
         b0_model: &str,
+        b1_model: Option<&str>,
         cache_root: &str,
     ) -> Result<Self, String> {
         unsafe {
@@ -117,25 +125,36 @@ impl NpuFlowEngine {
                 mem_info: ptr::null_mut(),
                 sess_enc: ptr::null_mut(),
                 sess_b0: ptr::null_mut(),
+                sess_b1: ptr::null_mut(),
                 x_prev: vec![0.0; 3 * ENC_H * ENC_W],
                 x_curr: vec![0.0; 3 * ENC_H * ENC_W],
                 f_prev: vec![0.0; 4 * ENC_H * ENC_W],
                 f_curr: vec![0.0; 4 * ENC_H * ENC_W],
                 b0_in: vec![0.0; 15 * FLOW_H * FLOW_W],
                 b0_raw: vec![0.0; 52 * B0_LOW_H * B0_LOW_W],
+                b0_d2s: vec![0.0; 13 * FLOW_H * FLOW_W],
+                b1_in: vec![0.0; 28 * ENC_H * ENC_W],
+                b1_raw: vec![0.0; 52 * FLOW_H * FLOW_W],
                 flow_uv: vec![0.0; FLOW_H * FLOW_W * 4],
                 mask: vec![0.5; FLOW_H * FLOW_W],
                 last_scene_cut: false,
                 last_is_static: false,
+                has_b1: false,
                 primed: false,
                 enc_in_name: CString::new(if is_v426 { "/ifnet/Slice_3_output_0" } else { "/Reshape_11_output_0" }).unwrap(),
                 enc_out_name: CString::new(if is_v426 { "/ifnet/encode/cnn3/ConvTranspose_output_0" } else { "/encode/cnn3/ConvTranspose_output_0" }).unwrap(),
                 b0_in_name: CString::new(if is_v426 { "/ifnet/block0/Resize_output_0" } else { "/block0/Resize_output_0" }).unwrap(),
                 b0_out_name: CString::new(if is_v426 { "/ifnet/block0/lastconv/lastconv.0/ConvTranspose_output_0" } else { "/block0/lastconv/lastconv.0/ConvTranspose_output_0" }).unwrap(),
+                b1_in_name: CString::new("/block1/Resize_output_0").unwrap(),
+                b1_out_name: CString::new("/block1/lastconv/lastconv.0/ConvTranspose_output_0").unwrap(),
             };
 
             let b0_ch_sz = FLOW_H * FLOW_W;
             for v in &mut engine.b0_in[14 * b0_ch_sz..15 * b0_ch_sz] {
+                *v = 0.5;
+            }
+            let enc_ch_sz = ENC_H * ENC_W;
+            for v in &mut engine.b1_in[15 * enc_ch_sz..16 * enc_ch_sz] {
                 *v = 0.5;
             }
 
@@ -229,8 +248,16 @@ impl NpuFlowEngine {
 
             engine.sess_enc = create_npu_session(enc_model, "vaip_enc_384", "enc_384_v1")?;
             engine.sess_b0 = create_npu_session(b0_model, "vaip_b0_384", "b0_384_v1")?;
+            if let Some(b1_p) = b1_model {
+                if std::path::Path::new(b1_p).exists() {
+                    if let Ok(s1) = create_npu_session(b1_p, "vaip_b1_384", "b1_384_v1") {
+                        engine.sess_b1 = s1;
+                        engine.has_b1 = true;
+                    }
+                }
+            }
             let ver_tag = if is_v426 { "RIFE v4.26" } else { "RIFE v4.25" };
-            eprintln!("[NPU] {ver_tag} 384x224 XDNA 2 NPU sessions ready (encode + block0, native 192x112 flow)!");
+            eprintln!("[NPU] {ver_tag} 384x224 XDNA 2 NPU sessions ready (encode + block0, has_b1={})!", engine.has_b1);
             Ok(engine)
         }
     }
@@ -297,7 +324,7 @@ impl NpuFlowEngine {
         Ok(())
     }
 
-    pub fn process_frame(&mut self, bgra: &[u8], row_pitch: usize) -> Result<bool, String> {
+    pub fn process_frame(&mut self, bgra: &[u8], row_pitch: usize, use_b1: bool) -> Result<bool, String> {
         Self::bgra_to_planar_rgb(bgra, row_pitch, &mut self.x_curr);
 
         // Fast strided Scene-Cut & Static/Duplicate Detection (~0.02ms CPU):
@@ -372,26 +399,165 @@ impl NpuFlowEngine {
             )?;
         }
 
-        // 4. Fused DepthToSpace(2) (CRD) directly into native 192x112 flow_uv + mask (4x less data!)
+        // 4. Fused DepthToSpace(2) (CRD)
         let hw_low = B0_LOW_H * B0_LOW_W;
+        let hw_mid = FLOW_H * FLOW_W;
         let inv_w: f32 = 1.0 / (FLOW_W as f32);
         let inv_h: f32 = 1.0 / (FLOW_H as f32);
-        for y in 0..B0_LOW_H {
-            for x in 0..B0_LOW_W {
-                let src_idx = y * B0_LOW_W + x;
-                for sy in 0..2 {
-                    let oy = y * 2 + sy;
-                    for sx in 0..2 {
-                        let ox = x * 2 + sx;
-                        let sub = sy * 2 + sx;
-                        let oidx = oy * FLOW_W + ox;
-                        let fbase = oidx * 4;
-                        self.flow_uv[fbase]     = self.b0_raw[(0 * 4 + sub) * hw_low + src_idx] * inv_w;
-                        self.flow_uv[fbase + 1] = self.b0_raw[(1 * 4 + sub) * hw_low + src_idx] * inv_h;
-                        self.flow_uv[fbase + 2] = self.b0_raw[(2 * 4 + sub) * hw_low + src_idx] * inv_w;
-                        self.flow_uv[fbase + 3] = self.b0_raw[(3 * 4 + sub) * hw_low + src_idx] * inv_h;
-                        let m_raw = self.b0_raw[(4 * 4 + sub) * hw_low + src_idx].clamp(-10.0, 10.0);
-                        self.mask[oidx] = 1.0 / (1.0 + (-m_raw).exp());
+
+        if use_b1 && self.has_b1 {
+            // Unpack all 13 channels [flow(4), mask(1), feat(8)] into b0_d2s [13, 112, 192]
+            for c in 0..13 {
+                let d_base = c * hw_mid;
+                for y in 0..B0_LOW_H {
+                    for x in 0..B0_LOW_W {
+                        let src_idx = y * B0_LOW_W + x;
+                        for sy in 0..2 {
+                            let oy = y * 2 + sy;
+                            for sx in 0..2 {
+                                let ox = x * 2 + sx;
+                                let sub = sy * 2 + sx;
+                                self.b0_d2s[d_base + oy * FLOW_W + ox] = self.b0_raw[(c * 4 + sub) * hw_low + src_idx];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Upscale b0_d2s 2x to 384x224 into b1_in[14, 16..28] & bilinear-warp x_prev/x_curr/f_prev/f_curr
+            let hw_hi = ENC_H * ENC_W;
+            let sample_up2 = |plane: &[f32], x: usize, y: usize| -> f32 {
+                let fx = (x as f32 + 0.5) * 0.5 - 0.5;
+                let fy = (y as f32 + 0.5) * 0.5 - 0.5;
+                let x0 = (fx.floor() as isize).clamp(0, (FLOW_W - 1) as isize) as usize;
+                let y0 = (fy.floor() as isize).clamp(0, (FLOW_H - 1) as isize) as usize;
+                let x1 = (x0 + 1).min(FLOW_W - 1);
+                let y1 = (y0 + 1).min(FLOW_H - 1);
+                let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+                let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+                let r0 = y0 * FLOW_W;
+                let r1 = y1 * FLOW_W;
+                let a = plane[r0 + x0] * (1.0 - wx) + plane[r0 + x1] * wx;
+                let b = plane[r1 + x0] * (1.0 - wx) + plane[r1 + x1] * wx;
+                a * (1.0 - wy) + b * wy
+            };
+
+            let b0_f0x = &self.b0_d2s[0 * hw_mid..1 * hw_mid];
+            let b0_f0y = &self.b0_d2s[1 * hw_mid..2 * hw_mid];
+            let b0_f1x = &self.b0_d2s[2 * hw_mid..3 * hw_mid];
+            let b0_f1y = &self.b0_d2s[3 * hw_mid..4 * hw_mid];
+            let b0_msk = &self.b0_d2s[4 * hw_mid..5 * hw_mid];
+
+            for y in 0..ENC_H {
+                let row_off = y * ENC_W;
+                for x in 0..ENC_W {
+                    let p = row_off + x;
+                    let f0x = sample_up2(b0_f0x, x, y) * 2.0;
+                    let f0y = sample_up2(b0_f0y, x, y) * 2.0;
+                    let f1x = sample_up2(b0_f1x, x, y) * 2.0;
+                    let f1y = sample_up2(b0_f1y, x, y) * 2.0;
+
+                    self.b1_in[14 * hw_hi + p] = sample_up2(b0_msk, x, y);
+                    self.b1_in[16 * hw_hi + p] = f0x;
+                    self.b1_in[17 * hw_hi + p] = f0y;
+                    self.b1_in[18 * hw_hi + p] = f1x;
+                    self.b1_in[19 * hw_hi + p] = f1y;
+
+                    // Bilinear warp coordinates for frame 0
+                    let gx0 = (x as f32 + f0x).clamp(0.0, (ENC_W - 1) as f32 - 1e-4);
+                    let gy0 = (y as f32 + f0y).clamp(0.0, (ENC_H - 1) as f32 - 1e-4);
+                    let ix0 = gx0 as usize; let iy0 = gy0 as usize;
+                    let wx0 = gx0 - ix0 as f32; let wy0 = gy0 - iy0 as f32;
+                    let w00 = (1.0 - wx0) * (1.0 - wy0); let w01 = wx0 * (1.0 - wy0);
+                    let w10 = (1.0 - wx0) * wy0; let w11 = wx0 * wy0;
+                    let i00 = iy0 * ENC_W + ix0; let i10 = i00 + ENC_W;
+                    for c in 0..3 {
+                        let base = c * hw_hi;
+                        self.b1_in[base + p] = self.x_prev[base + i00] * w00 + self.x_prev[base + i00 + 1] * w01
+                                             + self.x_prev[base + i10] * w10 + self.x_prev[base + i10 + 1] * w11;
+                    }
+                    for c in 0..4 {
+                        let base = c * hw_hi;
+                        self.b1_in[(6 + c) * hw_hi + p] = self.f_prev[base + i00] * w00 + self.f_prev[base + i00 + 1] * w01
+                                                        + self.f_prev[base + i10] * w10 + self.f_prev[base + i10 + 1] * w11;
+                    }
+
+                    // Bilinear warp coordinates for frame 1
+                    let gx1 = (x as f32 + f1x).clamp(0.0, (ENC_W - 1) as f32 - 1e-4);
+                    let gy1 = (y as f32 + f1y).clamp(0.0, (ENC_H - 1) as f32 - 1e-4);
+                    let ix1 = gx1 as usize; let iy1 = gy1 as usize;
+                    let wx1 = gx1 - ix1 as f32; let wy1 = gy1 - iy1 as f32;
+                    let v00 = (1.0 - wx1) * (1.0 - wy1); let v01 = wx1 * (1.0 - wy1);
+                    let v10 = (1.0 - wx1) * wy1; let v11 = wx1 * wy1;
+                    let j00 = iy1 * ENC_W + ix1; let j10 = j00 + ENC_W;
+                    for c in 0..3 {
+                        let base = c * hw_hi;
+                        self.b1_in[(3 + c) * hw_hi + p] = self.x_curr[base + j00] * v00 + self.x_curr[base + j00 + 1] * v01
+                                                        + self.x_curr[base + j10] * v10 + self.x_curr[base + j10 + 1] * v11;
+                    }
+                    for c in 0..4 {
+                        let base = c * hw_hi;
+                        self.b1_in[(10 + c) * hw_hi + p] = self.f_curr[base + j00] * v00 + self.f_curr[base + j00 + 1] * v01
+                                                         + self.f_curr[base + j10] * v10 + self.f_curr[base + j10 + 1] * v11;
+                    }
+                }
+            }
+            // Nearest-2x upscale for 8 feat channels (fast!)
+            for c in 0..8 {
+                let s_base = (5 + c) * hw_mid;
+                let d_base = (20 + c) * hw_hi;
+                for y in 0..ENC_H {
+                    let sr = s_base + (y >> 1) * FLOW_W;
+                    let dr = d_base + y * ENC_W;
+                    for x in 0..ENC_W {
+                        self.b1_in[dr + x] = self.b0_d2s[sr + (x >> 1)];
+                    }
+                }
+            }
+
+            // 5. Run rife_block1 on XDNA 2 NPU -> [1, 52, 112, 192]
+            unsafe {
+                Self::run_single_raw(
+                    self.api, self.mem_info, self.sess_b1,
+                    &self.b1_in_name, &self.b1_out_name,
+                    &mut self.b1_in, &[1, 28, ENC_H as i64, ENC_W as i64], &mut self.b1_raw,
+                )?;
+            }
+
+            // Combine block0 + 2x2-averaged block1 delta directly into native 192x112 flow_uv & mask!
+            for oidx in 0..hw_mid {
+                let fbase = oidx * 4;
+                let avg_d = |ch: usize| -> f32 {
+                    0.25 * (self.b1_raw[(ch * 4) * hw_mid + oidx]
+                          + self.b1_raw[(ch * 4 + 1) * hw_mid + oidx]
+                          + self.b1_raw[(ch * 4 + 2) * hw_mid + oidx]
+                          + self.b1_raw[(ch * 4 + 3) * hw_mid + oidx])
+                };
+                self.flow_uv[fbase]     = (self.b0_d2s[0 * hw_mid + oidx] + avg_d(0) * 0.5) * inv_w;
+                self.flow_uv[fbase + 1] = (self.b0_d2s[1 * hw_mid + oidx] + avg_d(1) * 0.5) * inv_h;
+                self.flow_uv[fbase + 2] = (self.b0_d2s[2 * hw_mid + oidx] + avg_d(2) * 0.5) * inv_w;
+                self.flow_uv[fbase + 3] = (self.b0_d2s[3 * hw_mid + oidx] + avg_d(3) * 0.5) * inv_h;
+                let m_raw = (self.b0_d2s[4 * hw_mid + oidx] + avg_d(4)).clamp(-10.0, 10.0);
+                self.mask[oidx] = 1.0 / (1.0 + (-m_raw).exp());
+            }
+        } else {
+            for y in 0..B0_LOW_H {
+                for x in 0..B0_LOW_W {
+                    let src_idx = y * B0_LOW_W + x;
+                    for sy in 0..2 {
+                        let oy = y * 2 + sy;
+                        for sx in 0..2 {
+                            let ox = x * 2 + sx;
+                            let sub = sy * 2 + sx;
+                            let oidx = oy * FLOW_W + ox;
+                            let fbase = oidx * 4;
+                            self.flow_uv[fbase]     = self.b0_raw[(0 * 4 + sub) * hw_low + src_idx] * inv_w;
+                            self.flow_uv[fbase + 1] = self.b0_raw[(1 * 4 + sub) * hw_low + src_idx] * inv_h;
+                            self.flow_uv[fbase + 2] = self.b0_raw[(2 * 4 + sub) * hw_low + src_idx] * inv_w;
+                            self.flow_uv[fbase + 3] = self.b0_raw[(3 * 4 + sub) * hw_low + src_idx] * inv_h;
+                            let m_raw = self.b0_raw[(4 * 4 + sub) * hw_low + src_idx].clamp(-10.0, 10.0);
+                            self.mask[oidx] = 1.0 / (1.0 + (-m_raw).exp());
+                        }
                     }
                 }
             }
@@ -411,6 +577,7 @@ impl Drop for NpuFlowEngine {
             let rel_env: unsafe extern "system" fn(OrtEnvPtr) = std::mem::transmute(*self.api.add(IDX_RELEASE_ENV));
             if !self.sess_enc.is_null() { rel_sess(self.sess_enc); }
             if !self.sess_b0.is_null() { rel_sess(self.sess_b0); }
+            if !self.sess_b1.is_null() { rel_sess(self.sess_b1); }
             if !self.mem_info.is_null() { rel_mem(self.mem_info); }
             if !self.env.is_null() { rel_env(self.env); }
         }
