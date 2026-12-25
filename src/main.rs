@@ -958,16 +958,18 @@ fn main() {
         }
     };
 
-    // 4-texture GPU ring + double-buffered staging for ZERO-STALL async readback:
-    // t0 = F_{k-3}, t1 = F_{k-2}, t2 = F_{k-1}, t3 = F_k
+    // 5-texture GPU ring + triple-buffered staging for ZERO-STALL exact temporal alignment:
+    // t0 = F_{k-4}, t1 = F_{k-3} (matches NPU flow(F_{k-4}->F_{k-3})!), t2 = F_{k-2}, t3 = F_{k-1}, t4 = F_k
     let mut t0 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
+    let mut t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut srv0 = unsafe { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv1 = unsafe { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv2 = unsafe { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv3 = unsafe { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let mut srv4 = unsafe { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
 
     let tex_down = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let rtv_down = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_down, None, Some(&mut r)).unwrap(); r.unwrap() };
@@ -1266,10 +1268,12 @@ fn main() {
                             t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
+                            t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
+                            srv4 = { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
                             ctx.OMSetRenderTargets(None, None);
                             drop(rtv_back);
                             let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1282,7 +1286,7 @@ fn main() {
                             window_shown = false;
                             warmup_frames = 3;
                         }
-                        ctx.CopyResource(&t3, &src_tex);
+                        ctx.CopyResource(&t4, &src_tex);
                     }
                 }
                 if let Some(ref d) = dup { let _ = d.ReleaseFrame(); }
@@ -1305,10 +1309,12 @@ fn main() {
                                 t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
+                                t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
+                                srv4 = { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 ctx.OMSetRenderTargets(None, None);
                                 drop(rtv_back);
                                 let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1347,7 +1353,7 @@ fn main() {
                 ctx.VSSetShader(&vs, None);
                 ctx.PSSetShader(&ps_down, None);
                 ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(srv4.clone())]));
                 ctx.RSSetViewports(Some(&[vp_down]));
                 ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
                 ctx.Draw(4, 0);
@@ -1526,13 +1532,15 @@ fn main() {
                 }
             }
 
-            // Rotate 4-texture ring (t0 <- t1 <- t2 <- t3) & 3-slot staging ring (read <- mid <- curr)
+            // Rotate 5-texture ring (t0 <- t1 <- t2 <- t3 <- t4) & 3-slot staging ring (read <- mid <- curr)
             std::mem::swap(&mut t0, &mut t1);
             std::mem::swap(&mut srv0, &mut srv1);
             std::mem::swap(&mut t1, &mut t2);
             std::mem::swap(&mut srv1, &mut srv2);
             std::mem::swap(&mut t2, &mut t3);
             std::mem::swap(&mut srv2, &mut srv3);
+            std::mem::swap(&mut t3, &mut t4);
+            std::mem::swap(&mut srv3, &mut srv4);
             std::mem::swap(&mut stage_read, &mut stage_mid);
             std::mem::swap(&mut stage_mid, &mut stage_curr);
             stage_count = stage_count.saturating_add(1);
