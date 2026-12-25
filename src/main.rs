@@ -406,15 +406,27 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         float final_m = lerp(m_alpha, sharp_m, ghost_w);
         out_col = lerp(best_c1, best_c0, final_m);
 
-        // Border-Aware Static-Pixel HUD Protection (prevents false triggers on white-on-white 3D objects in center!)
+        // Static Foreground / Character & HUD Protection:
+        // During fast camera spins, coarse flow can jump across a narrow stationary character or HUD,
+        // sampling background on both sides so the character literally vanishes on interpolated frames!
+        // Restoring lerp(r0, r1, uAlpha) ONLY when r0~=r1 AND out_col strongly disagrees with r1
+        // keeps characters & crosshairs solid while avoiding white-on-white false triggers!
         float fmag = length(fl.xy * uRes);
         bool in_hud_zone = (i.uv.y < 0.14) || (i.uv.y > 0.80) || (i.uv.x < 0.16) || (i.uv.x > 0.84);
-        if (fmag > 5.0 && in_hud_zone) {
+        if (fmag > 5.0 && (in_hud_zone || fmag > 14.0)) {
             float3 r0 = t0.Sample(samp, i.uv).rgb;
             float3 r1 = t1.Sample(samp, i.uv).rgb;
             float diff = max(max(abs(r0.r - r1.r), abs(r0.g - r1.g)), abs(r0.b - r1.b));
-            float hud_w = (1.0 - smoothstep(0.008, 0.024, diff)) * smoothstep(5.0, 12.0, fmag);
-            out_col = lerp(out_col, r1, hud_w);
+            if (in_hud_zone) {
+                float hud_w = (1.0 - smoothstep(0.008, 0.026, diff)) * smoothstep(5.0, 12.0, fmag);
+                out_col = lerp(out_col, r1, hud_w);
+            } else {
+                float warp_disagree = color_err(out_col, r1);
+                float fg_w = (1.0 - smoothstep(0.015, 0.055, diff))
+                           * smoothstep(0.055, 0.14, warp_disagree)
+                           * smoothstep(14.0, 26.0, fmag);
+                out_col = lerp(out_col, lerp(r0, r1, uAlpha), fg_w);
+            }
         }
 
         // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, zero ringing!)
