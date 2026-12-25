@@ -1334,8 +1334,8 @@ fn main() {
         };
         if acquired {
             let now = Instant::now();
-            let dt = now.duration_since(last_cap).as_secs_f64().clamp(0.008, 0.06);
-            ema_dt_s = ema_dt_s * 0.85 + dt * 0.15;
+            let dt = now.duration_since(last_cap).as_secs_f64().clamp(0.008, 0.100);
+            ema_dt_s = ema_dt_s * 0.78 + dt * 0.22;
             last_cap = now;
             real_frames += 1;
             fps_win_real += 1;
@@ -1456,14 +1456,14 @@ fn main() {
                 let (n_out, gap_between, min_gap_a) = if mode_idx == 1 {
                     (
                         3usize,
-                        Duration::from_secs_f64((ema_dt_s * 0.32).clamp(0.0045, 0.0150)),
-                        Duration::from_secs_f64((ema_dt_s * 0.26).clamp(0.0040, 0.0120)),
+                        Duration::from_secs_f64((ema_dt_s * 0.31).clamp(0.0045, 0.0320)),
+                        Duration::from_secs_f64((ema_dt_s * 0.29).clamp(0.0040, 0.0300)),
                     )
                 } else {
                     (
                         2usize,
-                        Duration::from_secs_f64((ema_dt_s * 0.45).clamp(0.0055, 0.0165)),
-                        Duration::from_secs_f64((ema_dt_s * 0.44).clamp(0.0050, 0.0160)),
+                        Duration::from_secs_f64((ema_dt_s * 0.46).clamp(0.0055, 0.0450)),
+                        Duration::from_secs_f64((ema_dt_s * 0.44).clamp(0.0050, 0.0430)),
                     )
                 };
 
