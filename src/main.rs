@@ -428,26 +428,27 @@ float4 ps_warp(VSOut i) : SV_TARGET {
     if (raw_side) {
         out_col = t1.Sample(samp, i.uv).rgb;
     } else {
-        // Ultra-lean 4-fetch warp using pre-refined 384x224 flow & mask!
-        float4 fl = tFlow.Sample(samp, i.uv);
-        float m   = tMask.Sample(samp, i.uv);
+        // Ultra-lean 4-fetch warp using pre-refined 384x224 flow & mask + native RDNA 3.5 FP16 (min16float)!
+        min16float4 fl = (min16float4)tFlow.Sample(samp, i.uv);
+        min16float  m  = (min16float)tMask.Sample(samp, i.uv);
+        min16float  a  = (min16float)uAlpha;
 
-        float2 f0 = fl.xy * (uAlpha * 2.0);
-        float2 f1 = fl.zw * ((1.0 - uAlpha) * 2.0);
-        float2 uv0 = i.uv + f0;
-        float2 uv1 = i.uv + f1;
+        float2 uv0 = i.uv + float2(fl.xy) * (uAlpha * 2.0);
+        float2 uv1 = i.uv + float2(fl.zw) * ((1.0 - uAlpha) * 2.0);
 
-        float3 best_c0 = t0.Sample(samp, saturate(uv0)).rgb;
-        float3 best_c1 = t1.Sample(samp, saturate(uv1)).rgb;
-        float best_err = color_err(best_c0, best_c1);
+        min16float3 best_c0 = (min16float3)t0.Sample(samp, saturate(uv0)).rgb;
+        min16float3 best_c1 = (min16float3)t1.Sample(samp, saturate(uv1)).rgb;
+        min16float3 d = abs(best_c0 - best_c1);
+        min16float best_err = (d.r + d.g + d.b) * min16float(0.3333333);
 
-        // Anti-Ghosting / Disocclusion Confidence (zero extra texture fetches!)
-        float fb_err = length((fl.xy + fl.zw) * uRes);
-        float m_alpha = saturate(m + (0.5 - uAlpha));
-        float ghost_w = max(smoothstep(0.08, 0.22, best_err), smoothstep(6.0, 18.0, fb_err) * 0.75);
-        float sharp_m = smoothstep(0.32, 0.68, m_alpha);
-        float final_m = lerp(m_alpha, sharp_m, ghost_w);
-        out_col = lerp(best_c1, best_c0, final_m);
+        // Anti-Ghosting / Disocclusion Confidence (packed FP16 ALU, zero extra texture fetches!)
+        min16float fb_err = (min16float)length((float2(fl.xy) + float2(fl.zw)) * uRes);
+        min16float m_alpha = saturate(m + (min16float(0.5) - a));
+        min16float ghost_w = max(smoothstep(min16float(0.08), min16float(0.22), best_err),
+                                 smoothstep(min16float(6.0), min16float(18.0), fb_err) * min16float(0.75));
+        min16float sharp_m = smoothstep(min16float(0.32), min16float(0.68), m_alpha);
+        min16float final_m = lerp(m_alpha, sharp_m, ghost_w);
+        out_col = float3(lerp(best_c1, best_c0, final_m));
 
         // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, zero ringing!)
         if ((uFlags & 4) != 0) {
@@ -649,7 +650,7 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> Vec<u8> {
             HLSL_SRC.as_ptr() as *const c_void,
             HLSL_SRC.len(),
             None, None, None,
-            entry, target, 0, 0,
+            entry, target, 1u32 << 15, 0, // D3DCOMPILE_OPTIMIZATION_LEVEL3
             &mut blob, Some(&mut err),
         );
         if hr.is_err() {
@@ -788,7 +789,7 @@ fn main() {
     let mut stats_out = String::new();
     let mut ready_file = String::new();
 
-    let mut use_b1_init: bool = true;
+    let mut use_b1_init: bool = false;
     load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
     USE_BLOCK1.store(use_b1_init, Ordering::Relaxed);
 
@@ -889,7 +890,7 @@ fn main() {
         let fl = [D3D_FEATURE_LEVEL_11_0];
         D3D11CreateDevice(
             None, D3D_DRIVER_TYPE_HARDWARE, None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
             Some(&fl), D3D11_SDK_VERSION,
             Some(&mut dev), None, Some(&mut ctx),
         ).expect("D3D11CreateDevice failed");
@@ -897,7 +898,10 @@ fn main() {
         let ctx = ctx.unwrap();
 
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
-        let _ = dxgi_dev.SetGPUThreadPriority(1); // Gentle priority: avoids stalls without hard-preempting DX12 games at 120Hz!
+        let _ = dxgi_dev.SetGPUThreadPriority(1);
+        if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
+            let _ = dxgi_dev1.SetMaximumFrameLatency(1);
+        }
         let adapter: IDXGIAdapter = dxgi_dev.GetAdapter().unwrap();
         let output: IDXGIOutput = adapter.EnumOutputs(0).unwrap();
         let output1: IDXGIOutput1 = output.cast().unwrap();
