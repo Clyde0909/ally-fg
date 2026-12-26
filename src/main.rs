@@ -119,10 +119,9 @@ bool sample_glyph(int g, int cx, int cy) {
 }
 
 int menu_char(int row, int col) {
-    // 7 rows: MODE / FLOW / SPLIT / GRAPH / FPS / BOOT / FG
+    // 6 rows: MODE / SPLIT / GRAPH / FPS / BOOT / FG
     if (col == 0) return (row == uMenuSel) ? 30 : 11;
     if (col == 1) return 11;
-    int b1 = (uFlags & 1);
     int fg = (uFlags & 2);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
@@ -138,42 +137,35 @@ int menu_char(int row, int col) {
         if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
         return 11;
     }
-    if (row == 1) { // FLOW : B0 / B1
-        static const int L[7] = {16, 19, 22, 11, 11, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 13;
-        if (col == 10) return (b1 != 0) ? 1 : 0;
-        return 11;
-    }
-    if (row == 2) { // SPLIT: OFF / ON
+    if (row == 1) { // SPLIT: OFF / ON
         static const int L[7] = {24, 23, 19, 18, 25, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uSplit != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 3) { // GRAPH: ON / OFF
+    if (row == 2) { // GRAPH: ON / OFF
         static const int L[7] = {17, 32, 12, 23, 31, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (gr != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 4) { // FPS  : ON / OFF
+    if (row == 3) { // FPS  : ON / OFF
         static const int L[7] = {16, 23, 24, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uShowFps != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 5) { // BOOT : ON / OFF
+    if (row == 4) { // BOOT : ON / OFF
         static const int L[7] = {13, 22, 22, 25, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (au != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 6) { // FG   : ON / OFF
+    if (row == 5) { // FG   : ON / OFF
         static const int L[7] = {16, 17, 11, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
@@ -186,14 +178,14 @@ int menu_char(int row, int col) {
 float3 draw_menu_hud(float3 base, float2 pos) {
     int mx = int(pos.x) - 14;
     int my = int(pos.y) - 52;
-    if (mx < 0 || my < 0 || mx >= 196 || my >= 192) return base;
+    if (mx < 0 || my < 0 || mx >= 196 || my >= 167) return base;
 
-    bool border = (mx == 0 || my == 0 || mx == 195 || my == 191);
+    bool border = (mx == 0 || my == 0 || mx == 195 || my == 166);
     float3 bg = border ? float3(0.28, 0.72, 0.95) : float3(0.03, 0.04, 0.07);
     float3 col = lerp(base, bg, border ? 0.90 : 0.80);
 
     int ry = my - 10;
-    if (ry < 0 || ry >= 175) return col;
+    if (ry < 0 || ry >= 150) return col;
     int row = ry / 25;
     int ly = ry - row * 25;
     if (row == uMenuSel) {
@@ -1574,11 +1566,11 @@ fn main() {
                 if menu_open {
                     if last_nav_t.elapsed() > Duration::from_millis(180) {
                         if up {
-                            menu_sel = (menu_sel + 6) % 7;
+                            menu_sel = (menu_sel + 5) % 6;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if down {
-                            menu_sel = (menu_sel + 1) % 7;
+                            menu_sel = (menu_sel + 1) % 6;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if left || right || btn_a {
@@ -1591,24 +1583,14 @@ fn main() {
                                     let pos = ORDER.iter().position(|&m| m == mode_idx).unwrap_or(0);
                                     mode_idx = ORDER[if left { (pos + 6) % 7 } else { (pos + 1) % 7 }];
                                 }
-                                1 => {
-                                    if has_b1_model {
-                                        let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
-                                        USE_BLOCK1.store(nxt, Ordering::Relaxed);
-                                        eprintln!("[NPU-FG] Flow={}", if nxt { "B0+B1" } else { "B0" });
-                                    } else {
-                                        USE_BLOCK1.store(false, Ordering::Relaxed);
-                                        eprintln!("[NPU-FG] Flow=B0 (B1 model not present)");
-                                    }
-                                }
-                                2 => { split_mode = !split_mode; }
-                                3 => { show_graph = !show_graph; }
-                                4 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
-                                5 => {
+                                1 => { split_mode = !split_mode; }
+                                2 => { show_graph = !show_graph; }
+                                3 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
+                                4 => {
                                     autostart_on = set_autostart(!autostart_on);
                                     AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
                                 }
-                                6 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
+                                5 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
                             persist_settings(

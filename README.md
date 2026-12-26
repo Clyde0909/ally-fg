@@ -28,10 +28,10 @@ On power-limited handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)**, t
 - **Zero-Injection Overlay:** Works on **Borderless / Windowed** games via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `Hardware: Independent Flip`). Standard Win32 `RegisterHotKey` (no `WH_KEYBOARD_LL` global keyboard hook).
 - **Unified Decoupled Fractional Clock:** Smooth pacing across 7 modes — **`2X` / `3X` / `4X` / `A60` / `A72` / `A90` / `A120`** — using Windows 11 High-Resolution Waitable Timers.
 - **True 0% Idle + 30 Hz Static Screen Throttle:** Releases DXGI Desktop Duplication when FG is OFF, and drops repeated `Present` calls to 30 Hz after 0.6 s of static screen (pause/menus/desktop).
-- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically loads/saves `MODE / FLOW / GRAPH / FPS` per foreground game `.exe`.
+- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically loads/saves `MODE / GRAPH / FPS` per foreground game `.exe`.
 - **In-Game Overlay & Polish:**
   - FPS pill (`real / out`) + Gamescope-style live frametime graph (adaptive colors relative to target output FPS).
-  - **7-row Gamepad Menu (`View + Menu` / `Alt + PageDown`):** `MODE`, `FLOW` (`B0/B1`), `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
+  - **6-row Gamepad Menu (`View + Menu` / `Alt + PageDown`):** `MODE`, `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
   - **No console window**, single-instance guard, tensor shape validation, friendly startup/inference error dialogs, system tray icon, auto-discovery of `Microsoft.WinML.AMD.NPU.EP.Framework*`, and automatic resolution-switch recovery.
 
 ---
@@ -58,7 +58,6 @@ On power-limited handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)**, t
   - `onnxruntime.dll` (ONNX Runtime 1.25.2+ WinML build)
   - `rife_encode_384x224_ctx.onnx`
   - `rife_block0_384x224_ctx.onnx` (native XDNA 2 `bfloat16`)
-  - `rife_block1_384x224_ctx.onnx` (optional `B1` refinement model)
 
 ### Quick Start
 
