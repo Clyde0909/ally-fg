@@ -1,13 +1,14 @@
 mod ort_npu;
 
 use ort_npu::{NpuFlowEngine, ENC_H, ENC_W, FLOW_H, FLOW_W};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use windows::core::{s, w, Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{s, w, Interface, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -16,10 +17,10 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
-    SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE,
-    THREAD_PRIORITY_HIGHEST,
+    CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, OpenProcess,
+    QueryFullProcessImageNameW, SetPriorityClass, SetThreadPriority, SetWaitableTimer,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -751,6 +752,125 @@ fn set_autostart(enable: bool) -> bool {
     is_autostart_enabled()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProfileCfg {
+    mode_idx: i32,
+    cas_sharp: bool,
+    show_graph: bool,
+    show_fps: i32,
+    use_b1: bool,
+}
+
+fn profiles_path() -> PathBuf {
+    app_dir().join("npu_fg_profiles.ini")
+}
+
+fn load_profiles() -> BTreeMap<String, ProfileCfg> {
+    let mut map = BTreeMap::new();
+    let Ok(txt) = std::fs::read_to_string(profiles_path()) else {
+        return map;
+    };
+    let mut cur_key: Option<String> = None;
+    let mut cur_cfg = ProfileCfg {
+        mode_idx: 0,
+        cas_sharp: false,
+        show_graph: true,
+        show_fps: 1,
+        use_b1: false,
+    };
+    for raw in txt.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+            if let Some(k) = cur_key.take() {
+                map.insert(k, cur_cfg);
+            }
+            cur_key = Some(line[1..line.len() - 1].trim().to_ascii_lowercase());
+            cur_cfg = ProfileCfg {
+                mode_idx: 0,
+                cas_sharp: false,
+                show_graph: true,
+                show_fps: 1,
+                use_b1: false,
+            };
+        } else if let Some((k, v)) = line.split_once('=') {
+            let n = v.trim().parse::<i32>().unwrap_or(0);
+            match k.trim() {
+                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 4),
+                "cas_sharp" => cur_cfg.cas_sharp = n != 0,
+                "show_graph" => cur_cfg.show_graph = n != 0,
+                "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
+                "use_b1" => cur_cfg.use_b1 = n != 0,
+                _ => {}
+            }
+        }
+    }
+    if let Some(k) = cur_key {
+        map.insert(k, cur_cfg);
+    }
+    map
+}
+
+fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
+    let mut out = String::from("# NPU-FG Per-Game Auto-Profiles (managed automatically)\n");
+    for (exe, cfg) in profiles {
+        out.push_str(&format!(
+            "\n[{exe}]\nmode_idx={}\ncas_sharp={}\nshow_graph={}\nshow_fps={}\nuse_b1={}\n",
+            cfg.mode_idx,
+            if cfg.cas_sharp { 1 } else { 0 },
+            if cfg.show_graph { 1 } else { 0 },
+            cfg.show_fps,
+            if cfg.use_b1 { 1 } else { 0 },
+        ));
+    }
+    let _ = std::fs::write(profiles_path(), out);
+}
+
+fn get_foreground_game_exe() -> Option<String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = Path::new(&full).file_name()?.to_string_lossy().to_ascii_lowercase();
+        const IGNORED: &[&str] = &[
+            "npu_fg.exe",
+            "explorer.exe",
+            "searchhost.exe",
+            "shellexperiencehost.exe",
+            "startmenuexperiencehost.exe",
+            "applicationframehost.exe",
+            "textinputhost.exe",
+            "taskmgr.exe",
+            "lockapp.exe",
+            "dwm.exe",
+            "armourycrate.exe",
+            "armourycrate.usersessionhelper.exe",
+            "acse.exe",
+        ];
+        if IGNORED.contains(&exe.as_str()) {
+            return None;
+        }
+        Some(exe)
+    }
+}
+
 fn save_cfg(mode_idx: i32, cas_sharp: bool, show_graph: bool, show_fps: i32, use_b1: bool) {
     let txt = format!(
         "mode_idx={mode_idx}\ncas_sharp={}\nshow_graph={}\nshow_fps={show_fps}\nuse_b1={}\n",
@@ -1082,6 +1202,26 @@ fn main() {
     let mut prev_menu_combo: bool = false;
     let mut warmup_frames: u32 = 0;
     let mut rumble_until: Option<Instant> = None;
+    let mut profiles = load_profiles();
+    let mut current_game_exe: Option<String> = None;
+    let mut last_profile_poll = t_start - Duration::from_secs(2);
+
+    let persist_settings = |profiles: &mut BTreeMap<String, ProfileCfg>,
+                            current_game_exe: &Option<String>,
+                            mode_idx: i32,
+                            cas_sharp: bool,
+                            show_graph: bool,
+                            show_fps: i32,
+                            use_b1: bool| {
+        save_cfg(mode_idx, cas_sharp, show_graph, show_fps, use_b1);
+        if let Some(exe) = current_game_exe {
+            profiles.insert(
+                exe.clone(),
+                ProfileCfg { mode_idx, cas_sharp, show_graph, show_fps, use_b1 },
+            );
+            save_profiles(profiles);
+        }
+    };
 
     let pulse_rumble = |rumble_until: &mut Option<Instant>, strength: u16| {
         unsafe {
@@ -1132,6 +1272,29 @@ fn main() {
     loop {
         if should_quit || (duration_s > 0.0 && t_start.elapsed().as_secs_f64() >= duration_s) {
             break;
+        }
+
+        // Per-Game Auto-Profiles: poll foreground window .exe once per second (<0.02ms)
+        if last_profile_poll.elapsed() >= Duration::from_secs(1) {
+            last_profile_poll = Instant::now();
+            if let Some(exe) = get_foreground_game_exe() {
+                if current_game_exe.as_deref() != Some(exe.as_str()) {
+                    if let Some(&prof) = profiles.get(&exe) {
+                        mode_idx = prof.mode_idx;
+                        cas_sharp = prof.cas_sharp;
+                        show_graph = prof.show_graph;
+                        show_fps = prof.show_fps;
+                        USE_BLOCK1.store(prof.use_b1, Ordering::Relaxed);
+                        eprintln!(
+                            "[NPU-FG] Loaded profile [{exe}]: mode={mode_idx} b1={} sharp={cas_sharp} graph={show_graph} fps={show_fps}",
+                            prof.use_b1
+                        );
+                    } else {
+                        eprintln!("[NPU-FG] Active game [{exe}] (using global defaults)");
+                    }
+                    current_game_exe = Some(exe);
+                }
+            }
         }
         // Pump Win32 messages (keeps WH_KEYBOARD_LL responsive!)
         unsafe {
@@ -1221,7 +1384,15 @@ fn main() {
                                 7 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
-                            save_cfg(mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
+                            persist_settings(
+                                &mut profiles,
+                                &current_game_exe,
+                                mode_idx,
+                                cas_sharp,
+                                show_graph,
+                                show_fps,
+                                USE_BLOCK1.load(Ordering::Relaxed),
+                            );
                         } else if btn_b {
                             menu_open = false;
                             last_nav_t = Instant::now();
@@ -1265,8 +1436,18 @@ fn main() {
                     eprintln!("[NPU-FG] Toggled active={active}");
                 }
             }
-            2 => { mode_idx = 0; pulse_rumble(&mut rumble_until, 18000); eprintln!("[NPU-FG] Mode=2X"); }
-            3 => { mode_idx = 1; pulse_rumble(&mut rumble_until, 24000); eprintln!("[NPU-FG] Mode=3X"); }
+            2 => {
+                mode_idx = 0;
+                pulse_rumble(&mut rumble_until, 18000);
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
+                eprintln!("[NPU-FG] Mode=2X");
+            }
+            3 => {
+                mode_idx = 1;
+                pulse_rumble(&mut rumble_until, 24000);
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
+                eprintln!("[NPU-FG] Mode=3X");
+            }
             4 => { eprintln!("[NPU-FG] Exiting on Ctrl+Alt+Q."); should_quit = true; }
             5 => { split_mode = !split_mode; pulse_rumble(&mut rumble_until, 20000); eprintln!("[NPU-FG] Split={split_mode}"); }
             7 => {
@@ -1303,7 +1484,11 @@ fn main() {
             break;
         }
         if !active && !menu_open {
-            std::thread::sleep(Duration::from_millis(8));
+            // True 0% GPU/NPU Idle: release Desktop Duplication handle so DWM has zero capture overhead!
+            if dup.is_some() {
+                dup = None;
+            }
+            std::thread::sleep(Duration::from_millis(16));
             continue;
         }
 
@@ -1426,128 +1611,132 @@ fn main() {
             real_frames += 1;
             fps_win_real += 1;
 
-            // 1. Enqueue async GPU Downscale F_k -> stage_curr
-            let t_g0 = Instant::now();
-            unsafe {
-                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                ctx.VSSetShader(&vs, None);
-                ctx.PSSetShader(&ps_down, None);
-                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
-                ctx.RSSetViewports(Some(&[vp_down]));
-                ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
-                ctx.Draw(3, 0);
-                ctx.CopyResource(&stage_curr, &tex_down);
-            }
-            gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
-
-            // 2. NON-BLOCKING check for previous NPU result
-            let mut prev_npu = if in_flight {
-                match rx_out.try_recv() {
-                    Ok(r) => { in_flight = false; Some(r) }
-                    Err(_) => None,
+            // 1-3. Only run GPU downscale, staging readback, NPU optical flow & flow refinement when FG is ACTIVE!
+            // When !active && menu_open, skip all NPU/GPU flow work (0% NPU, near-0% GPU).
+            if active {
+                // 1. Enqueue async GPU Downscale F_k -> stage_curr
+                let t_g0 = Instant::now();
+                unsafe {
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ctx.VSSetShader(&vs, None);
+                    ctx.PSSetShader(&ps_down, None);
+                    ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                    ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
+                    ctx.RSSetViewports(Some(&[vp_down]));
+                    ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
+                    ctx.Draw(3, 0);
+                    ctx.CopyResource(&stage_curr, &tex_down);
                 }
-            } else {
-                None
-            };
-            if let Some(ref mut r) = prev_npu {
-                std::mem::swap(&mut bgra_pool, &mut r.bgra_recycled);
-            }
+                gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. NON-BLOCKING readback of stage_read (only dispatch when NPU worker is idle!)
-            if stage_count >= 1 && !in_flight {
-                let mapped_ok = unsafe {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    let hr = ctx.Map(&stage_read, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
-                    if hr.is_ok() {
-                        let pitch = mapped.RowPitch as usize;
-                        let src_ptr = mapped.pData as *const u8;
-                        for y in 0..ENC_H {
-                            std::ptr::copy_nonoverlapping(
-                                src_ptr.add(y * pitch),
-                                bgra_pool.as_mut_ptr().add(y * ENC_W * 4),
-                                ENC_W * 4,
-                            );
-                        }
-                        ctx.Unmap(&stage_read, 0);
-                        true
-                    } else {
-                        false
+                // 2. NON-BLOCKING check for previous NPU result
+                let mut prev_npu = if in_flight {
+                    match rx_out.try_recv() {
+                        Ok(r) => { in_flight = false; Some(r) }
+                        Err(_) => None,
                     }
+                } else {
+                    None
                 };
-                if mapped_ok {
-                    if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
-                    if flow_pool.len() != FLOW_H * FLOW_W * 4 { flow_pool.resize(FLOW_H * FLOW_W * 4, 0); }
-                    if mask_pool.len() != FLOW_H * FLOW_W { mask_pool.resize(FLOW_H * FLOW_W, 128); }
-                    let send_bgra = std::mem::take(&mut bgra_pool);
-                    let send_flow = std::mem::take(&mut flow_pool);
-                    let send_mask = std::mem::take(&mut mask_pool);
-                    if tx_in.send((real_frames, send_bgra, send_flow, send_mask)).is_ok() {
-                        in_flight = true;
+                if let Some(ref mut r) = prev_npu {
+                    std::mem::swap(&mut bgra_pool, &mut r.bgra_recycled);
+                }
+
+                // 3. NON-BLOCKING readback of stage_read (only dispatch when NPU worker is idle!)
+                if stage_count >= 1 && !in_flight {
+                    let mapped_ok = unsafe {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        let hr = ctx.Map(&stage_read, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
+                        if hr.is_ok() {
+                            let pitch = mapped.RowPitch as usize;
+                            let src_ptr = mapped.pData as *const u8;
+                            for y in 0..ENC_H {
+                                std::ptr::copy_nonoverlapping(
+                                    src_ptr.add(y * pitch),
+                                    bgra_pool.as_mut_ptr().add(y * ENC_W * 4),
+                                    ENC_W * 4,
+                                );
+                            }
+                            ctx.Unmap(&stage_read, 0);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if mapped_ok {
+                        if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
+                        if flow_pool.len() != FLOW_H * FLOW_W * 4 { flow_pool.resize(FLOW_H * FLOW_W * 4, 0); }
+                        if mask_pool.len() != FLOW_H * FLOW_W { mask_pool.resize(FLOW_H * FLOW_W, 128); }
+                        let send_bgra = std::mem::take(&mut bgra_pool);
+                        let send_flow = std::mem::take(&mut flow_pool);
+                        let send_mask = std::mem::take(&mut mask_pool);
+                        if tx_in.send((real_frames, send_bgra, send_flow, send_mask)).is_ok() {
+                            in_flight = true;
+                        }
                     }
                 }
-            }
 
-            // Upload fresh NPU flow/mask ONLY if it matches the latest frame (discard late/stale flows -> zero rollback!)
-            flow_fresh = false;
-            if let Some(res) = prev_npu {
-                let recycle_flow = res.flow_i16;
-                let recycle_mask = res.mask_u8;
-                let is_on_time = res.frame_id + 1 >= real_frames;
-                is_idle_static = res.is_static;
-                if res.ready && is_on_time && !res.is_static {
-                    npu_ms_sum += res.npu_ms;
-                    npu_runs += 1;
-                    last_scene_cut = res.scene_cut;
-                    unsafe {
-                        let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
-                        ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
-                        let f_pitch = m_f.RowPitch as usize;
-                        for y in 0..FLOW_H {
-                            std::ptr::copy_nonoverlapping(
-                                recycle_flow.as_ptr().add(y * FLOW_W * 4) as *const u8,
-                                (m_f.pData as *mut u8).add(y * f_pitch),
-                                FLOW_W * 8,
-                            );
+                // Upload fresh NPU flow/mask ONLY if it matches the latest frame (discard late/stale flows -> zero rollback!)
+                flow_fresh = false;
+                if let Some(res) = prev_npu {
+                    let recycle_flow = res.flow_i16;
+                    let recycle_mask = res.mask_u8;
+                    let is_on_time = res.frame_id + 1 >= real_frames;
+                    is_idle_static = res.is_static;
+                    if res.ready && is_on_time && !res.is_static {
+                        npu_ms_sum += res.npu_ms;
+                        npu_runs += 1;
+                        last_scene_cut = res.scene_cut;
+                        unsafe {
+                            let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
+                            ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
+                            let f_pitch = m_f.RowPitch as usize;
+                            for y in 0..FLOW_H {
+                                std::ptr::copy_nonoverlapping(
+                                    recycle_flow.as_ptr().add(y * FLOW_W * 4) as *const u8,
+                                    (m_f.pData as *mut u8).add(y * f_pitch),
+                                    FLOW_W * 8,
+                                );
+                            }
+                            ctx.Unmap(&tex_flow, 0);
+
+                            let mut m_m = D3D11_MAPPED_SUBRESOURCE::default();
+                            ctx.Map(&tex_mask, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_m)).unwrap();
+                            let m_pitch = m_m.RowPitch as usize;
+                            for y in 0..FLOW_H {
+                                std::ptr::copy_nonoverlapping(
+                                    recycle_mask.as_ptr().add(y * FLOW_W),
+                                    (m_m.pData as *mut u8).add(y * m_pitch),
+                                    FLOW_W,
+                                );
+                            }
+                            ctx.Unmap(&tex_mask, 0);
+
+                            // Pre-refine flow ONCE per real game frame at 384x224 (~0.08ms GPU) -> keeps ps_warp ultra-lean (4 fetches)!
+                            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                            ctx.VSSetShader(&vs, None);
+                            ctx.PSSetShader(&ps_refine, None);
+                            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                            ctx.PSSetShaderResources(0, Some(&[
+                                Some(srv0.clone()), Some(srv1.clone()),
+                                Some(srv_flow.clone()), Some(srv_mask.clone()),
+                            ]));
+                            ctx.RSSetViewports(Some(&[vp_down]));
+                            ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
+                            ctx.Draw(3, 0);
+                            ctx.OMSetRenderTargets(None, None);
                         }
-                        ctx.Unmap(&tex_flow, 0);
-
-                        let mut m_m = D3D11_MAPPED_SUBRESOURCE::default();
-                        ctx.Map(&tex_mask, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_m)).unwrap();
-                        let m_pitch = m_m.RowPitch as usize;
-                        for y in 0..FLOW_H {
-                            std::ptr::copy_nonoverlapping(
-                                recycle_mask.as_ptr().add(y * FLOW_W),
-                                (m_m.pData as *mut u8).add(y * m_pitch),
-                                FLOW_W,
-                            );
-                        }
-                        ctx.Unmap(&tex_mask, 0);
-
-                        // Pre-refine flow ONCE per real game frame at 384x224 (~0.08ms GPU) -> keeps ps_warp ultra-lean (4 fetches)!
-                        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                        ctx.VSSetShader(&vs, None);
-                        ctx.PSSetShader(&ps_refine, None);
-                        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                        ctx.PSSetShaderResources(0, Some(&[
-                            Some(srv0.clone()), Some(srv1.clone()),
-                            Some(srv_flow.clone()), Some(srv_mask.clone()),
-                        ]));
-                        ctx.RSSetViewports(Some(&[vp_down]));
-                        ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
-                        ctx.Draw(3, 0);
-                        ctx.OMSetRenderTargets(None, None);
+                        has_uploaded_flow = true;
+                        flow_fresh = true;
                     }
-                    has_uploaded_flow = true;
-                    flow_fresh = true;
+                    flow_pool = recycle_flow;
+                    mask_pool = recycle_mask;
                 }
-                flow_pool = recycle_flow;
-                mask_pool = recycle_mask;
             }
 
             if warmup_frames > 0 {
                 warmup_frames -= 1;
-            } else if !is_adaptive && has_uploaded_flow {
+            } else if !is_adaptive && (has_uploaded_flow || !active) {
                 // Fixed 2X / 3X Mode
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
@@ -1576,6 +1765,9 @@ fn main() {
                         graph_ring.copy_within(1..64, 0);
                         graph_ring[63] = ft_ms;
 
+                        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        ctx.VSSetShader(&vs, None);
+                        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                         ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
                         ctx.RSSetViewports(Some(&[vp_full]));
                         ctx.PSSetShader(if mode == 1 { &ps_copy } else { &ps_warp }, None);
@@ -1632,7 +1824,7 @@ fn main() {
         }
 
         // TRUE Fractional-Clock Adaptive Mode (A72 / A90 / A120): decoupled clock with max 4x multiplier cap (prevents GPU starvation on heavy 20 FPS games!)
-        if is_adaptive && warmup_frames == 0 && has_uploaded_flow {
+        if is_adaptive && warmup_frames == 0 && (has_uploaded_flow || !active) {
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
             let want_fps: f64 = match mode_idx { 2 => 72.0, 3 => 90.0, _ => 120.0 };
             let target_fps = want_fps.min((base_fps * 4.0).max(48.0));
@@ -1662,7 +1854,7 @@ fn main() {
                     ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[
                         Some(srv0.clone()), Some(srv1.clone()),
-                        Some(srv_flow.clone()), Some(srv_mask.clone()),
+                        Some(srv_flow_ref.clone()), Some(srv_mask_ref.clone()),
                     ]));
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
                     ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();

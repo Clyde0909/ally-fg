@@ -263,6 +263,7 @@ impl NpuFlowEngine {
     }
 
     /// Convert ENC_W x ENC_H BGRA8 bytes to planar [1, 3, ENC_H, ENC_W] RGB f32 [0..1]
+    /// Auto-vectorized with chunks_exact + zipped row slices (zero bounds checks in inner loop).
     fn bgra_to_planar_rgb(bgra: &[u8], row_pitch: usize, dst: &mut [f32]) {
         let plane = ENC_H * ENC_W;
         let (r_plane, rest) = dst.split_at_mut(plane);
@@ -271,11 +272,18 @@ impl NpuFlowEngine {
         for y in 0..ENC_H {
             let src_row = &bgra[y * row_pitch..y * row_pitch + ENC_W * 4];
             let dst_off = y * ENC_W;
-            for x in 0..ENC_W {
-                let s = x * 4;
-                b_plane[dst_off + x] = src_row[s] as f32 * INV255;
-                g_plane[dst_off + x] = src_row[s + 1] as f32 * INV255;
-                r_plane[dst_off + x] = src_row[s + 2] as f32 * INV255;
+            let r_row = &mut r_plane[dst_off..dst_off + ENC_W];
+            let g_row = &mut g_plane[dst_off..dst_off + ENC_W];
+            let b_row = &mut b_plane[dst_off..dst_off + ENC_W];
+            for (((px, r), g), b) in src_row
+                .chunks_exact(4)
+                .zip(r_row.iter_mut())
+                .zip(g_row.iter_mut())
+                .zip(b_row.iter_mut())
+            {
+                *b = px[0] as f32 * INV255;
+                *g = px[1] as f32 * INV255;
+                *r = px[2] as f32 * INV255;
             }
         }
     }
@@ -369,6 +377,7 @@ impl NpuFlowEngine {
         }
 
         // 2. Anti-aliased 2x2 box-average downscale into b0_in [1, 15, 112, 192]
+        // Auto-vectorized with chunks_exact(2) row pairs (zero bounds checks).
         let b0_ch_sz = FLOW_H * FLOW_W;
         let pack_down2_box = |src: &[f32], n_ch: usize, dst: &mut [f32], dst_ch_start: usize| {
             for c in 0..n_ch {
@@ -378,9 +387,15 @@ impl NpuFlowEngine {
                     let sr0 = s_base + (y * 2) * ENC_W;
                     let sr1 = sr0 + ENC_W;
                     let dr = d_base + y * FLOW_W;
-                    for x in 0..FLOW_W {
-                        let sx = x * 2;
-                        dst[dr + x] = 0.25 * (src[sr0 + sx] + src[sr0 + sx + 1] + src[sr1 + sx] + src[sr1 + sx + 1]);
+                    let row0 = &src[sr0..sr0 + ENC_W];
+                    let row1 = &src[sr1..sr1 + ENC_W];
+                    let dst_row = &mut dst[dr..dr + FLOW_W];
+                    for ((p0, p1), out) in row0
+                        .chunks_exact(2)
+                        .zip(row1.chunks_exact(2))
+                        .zip(dst_row.iter_mut())
+                    {
+                        *out = 0.25 * (p0[0] + p0[1] + p1[0] + p1[1]);
                     }
                 }
             }
