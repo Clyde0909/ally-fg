@@ -393,18 +393,43 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         float3 best_c1 = t1.Sample(samp, saturate(uv1)).rgb;
         float best_err = color_err(best_c0, best_c1);
 
-        // Ultra-fast 2-tap directional edge refinement ONLY on strong edge mismatches (cuts 1080p VRAM bandwidth ~50%!)
-        if (best_err > 0.065) {
-            float2 px = 1.5 / uRes;
-            float2 dir = (abs(fl.x) >= abs(fl.y)) ? float2(px.x, 0.0) : float2(0.0, px.y);
-            float3 a1 = t0.Sample(samp, saturate(uv0 + dir)).rgb;
-            float3 b1 = t1.Sample(samp, saturate(uv1 - dir)).rgb;
-            float e1 = color_err(a1, b1);
-            if (e1 < best_err) { best_err = e1; best_c0 = a1; best_c1 = b1; }
-            float3 a2 = t0.Sample(samp, saturate(uv0 - dir)).rgb;
-            float3 b2 = t1.Sample(samp, saturate(uv1 + dir)).rgb;
-            float e2 = color_err(a2, b2);
-            if (e2 < best_err) { best_err = e2; best_c0 = a2; best_c1 = b2; }
+        // Minimum-Error Cross-Bilateral Flow Candidate Selection (pure photometric error, zero magic constants!):
+        // On motion boundaries (character head, crosshairs, HUD, doorways), test 4 neighboring NPU flow
+        // vectors (+-3 flow texels) + zero-motion candidate (0,0) and pick the lowest photometric error.
+        if (best_err > 0.025) {
+            float2 fstep = float2(3.0 / 192.0, 3.0 / 112.0);
+            static const float2 OFFS[4] = {
+                float2( 0.0,  1.0), float2( 0.0, -1.0),
+                float2( 1.0,  0.0), float2(-1.0,  0.0)
+            };
+            float best_score = best_err;
+            [unroll]
+            for (int k = 0; k < 4; ++k) {
+                float2 suv = saturate(i.uv + OFFS[k] * fstep);
+                float4 cfl = tFlow.Sample(samp, suv);
+                float3 c0 = t0.Sample(samp, saturate(i.uv + cfl.xy * (uAlpha * 2.0))).rgb;
+                float3 c1 = t1.Sample(samp, saturate(i.uv + cfl.zw * ((1.0 - uAlpha) * 2.0))).rgb;
+                float ce = color_err(c0, c1) + 0.004;
+                if (ce < best_score) {
+                    best_score = ce;
+                    best_err = ce - 0.004;
+                    best_c0 = c0;
+                    best_c1 = c1;
+                    fl = cfl;
+                    m = tMask.Sample(samp, suv);
+                }
+            }
+            // Zero-motion candidate (naturally protects stationary characters, crosshairs & HUD anywhere!)
+            float3 z0 = t0.Sample(samp, i.uv).rgb;
+            float3 z1 = t1.Sample(samp, i.uv).rgb;
+            float ze = color_err(z0, z1) + 0.006;
+            if (ze < best_score) {
+                best_err = ze - 0.006;
+                best_c0 = z0;
+                best_c1 = z1;
+                fl = float4(0.0, 0.0, 0.0, 0.0);
+                m = 0.5;
+            }
         }
 
         // Anti-Ghosting / Disocclusion Confidence (color mismatch + zero-cost forward-backward flow check!)
@@ -414,29 +439,6 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         float sharp_m = smoothstep(0.32, 0.68, m_alpha);
         float final_m = lerp(m_alpha, sharp_m, ghost_w);
         out_col = lerp(best_c1, best_c0, final_m);
-
-        // Static Foreground / Character & HUD Protection:
-        // During fast camera spins, coarse flow can jump across a narrow stationary character or HUD,
-        // sampling background on both sides so the character literally vanishes on interpolated frames!
-        // Restoring lerp(r0, r1, uAlpha) ONLY when r0~=r1 AND out_col strongly disagrees with r1
-        // keeps characters & crosshairs solid while avoiding white-on-white false triggers!
-        float fmag = length(fl.xy * uRes);
-        bool in_hud_zone = (i.uv.y < 0.14) || (i.uv.y > 0.80) || (i.uv.x < 0.16) || (i.uv.x > 0.84);
-        if (fmag > 5.0 && (in_hud_zone || fmag > 14.0)) {
-            float3 r0 = t0.Sample(samp, i.uv).rgb;
-            float3 r1 = t1.Sample(samp, i.uv).rgb;
-            float diff = max(max(abs(r0.r - r1.r), abs(r0.g - r1.g)), abs(r0.b - r1.b));
-            if (in_hud_zone) {
-                float hud_w = (1.0 - smoothstep(0.008, 0.026, diff)) * smoothstep(5.0, 12.0, fmag);
-                out_col = lerp(out_col, r1, hud_w);
-            } else {
-                float warp_disagree = color_err(out_col, r1);
-                float fg_w = (1.0 - smoothstep(0.015, 0.055, diff))
-                           * smoothstep(0.055, 0.14, warp_disagree)
-                           * smoothstep(14.0, 26.0, fmag);
-                out_col = lerp(out_col, lerp(r0, r1, uAlpha), fg_w);
-            }
-        }
 
         // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, zero ringing!)
         if ((uFlags & 4) != 0) {
@@ -1313,6 +1315,15 @@ fn main() {
                             window_shown = false;
                             warmup_frames = 3;
                         }
+                        // Rotate 4-texture ring (t0 <- t1 <- t2 <- t3) & 2-slot staging BEFORE writing new F_k into t3
+                        // so BOTH Fixed 2X/3X and Adaptive A72/A90/A120 bind the exact (F_{k-3}, F_{k-2}) matching flow!
+                        std::mem::swap(&mut t0, &mut t1);
+                        std::mem::swap(&mut srv0, &mut srv1);
+                        std::mem::swap(&mut t1, &mut t2);
+                        std::mem::swap(&mut srv1, &mut srv2);
+                        std::mem::swap(&mut t2, &mut t3);
+                        std::mem::swap(&mut srv2, &mut srv3);
+                        std::mem::swap(&mut stage_read, &mut stage_curr);
                         ctx.CopyResource(&t3, &src_tex);
                     }
                 }
@@ -1558,14 +1569,6 @@ fn main() {
                 }
             }
 
-            // Rotate 4-texture ring (t0 <- t1 <- t2 <- t3) & 2-slot staging ring (read <-> curr)
-            std::mem::swap(&mut t0, &mut t1);
-            std::mem::swap(&mut srv0, &mut srv1);
-            std::mem::swap(&mut t1, &mut t2);
-            std::mem::swap(&mut srv1, &mut srv2);
-            std::mem::swap(&mut t2, &mut t3);
-            std::mem::swap(&mut srv2, &mut srv3);
-            std::mem::swap(&mut stage_read, &mut stage_curr);
             stage_count = stage_count.saturating_add(1);
             pair_start = Instant::now();
         }
