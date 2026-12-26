@@ -71,6 +71,14 @@ On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryze
   - `rife_block0_384x224_ctx.onnx` (RIFE v4.25 Lite native XDNA 2 **`bfloat16`** EP Context)
   - `rife_block1_384x224_ctx.onnx` (optional `B1` refinement model)
 
+### Quick Start (Pre-built Release)
+
+1. From the latest **GitHub Release**, download:
+   - `npu_fg.exe` *(built transparently from source via GitHub Actions, with `npu_fg.exe.sha256`)*
+   - `NPU-FrameGen-Runtime-XDNA2-win-x64.zip` *(contains `onnxruntime.dll` + pre-compiled XDNA 2 RIFE models)*
+2. Extract the runtime zip and place `npu_fg.exe` in the same folder.
+3. Double-click `npu_fg.exe` (it starts in the system tray). Launch your game in **Borderless Windowed** mode and press **`Alt + PageUp`** (or `View + R3`)!
+
 ### Build from source
 
 ```bash
