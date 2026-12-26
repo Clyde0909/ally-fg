@@ -1,90 +1,179 @@
 <p align="center">
-  <img src="assets/icon.png" width="128" alt="NPU FrameGen icon" />
+  <img src="assets/icon.png" width="84" alt="">
 </p>
 
-<h1 align="center">NPU FrameGen (AMD XDNA 2)</h1>
+<h1 align="center">NPU FrameGen</h1>
 
 <p align="center">
-  <b>Real-time Game Frame Generation offloaded to the AMD XDNA 2 NPU</b><br/>
-  Native Rust · Direct3D 11 · HLSL FP16 · Windows ML (VitisAI EP) · RIFE v4.25 Lite
+  <strong>More FPS on screen at low power settings.</strong><br>
+  Built for Windows 11 handhelds with an AMD XDNA 2 NPU.
 </p>
 
----
+<p align="center">
+  <a href="#get-started">Get started</a> &nbsp; · &nbsp;
+  <a href="#performance-at-13-w">Benchmarks</a> &nbsp; · &nbsp;
+  <a href="#controls">Controls</a> &nbsp; · &nbsp;
+  <a href="#fps-and-frame-times">Read the graph</a> &nbsp; · &nbsp;
+  <a href="#try-it-on-youtube">YouTube</a> &nbsp; · &nbsp;
+  <a href="#common-questions">FAQ</a>
+</p>
 
-## Why?
+NPU FrameGen was built for gaming on the go. If you like to play at **13–17 W**, you can keep that power setting and get smoother motion by adding frames between the ones your game renders.
 
-On power-limited handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)**, traditional GPU frame generators compete with the game for the same iGPU. **NPU FrameGen (`v0.4.3-rc.1`)** offloads the optical-flow neural network (**RIFE v4.25 Lite `block0`**, compiled natively to **XDNA 2 `bfloat16`**) onto the dedicated **AMD XDNA 2 NPU**, reducing iGPU overhead to lightweight frame capture, downscale, refinement, and warping.
+To keep GPU overhead low, the app runs motion estimation on your AMD chip’s AI processor (the **NPU**). The GPU still captures and draws frames, so the game’s own FPS can drop, especially when the GPU is already busy.
 
-> **Tested Hardware:** Verified on **ROG Xbox Ally X** (Ryzen AI Z2 Extreme, Windows 11, 1600×900 Borderless). Other AMD XDNA 2 devices (Ryzen AI 300 Strix Point / Strix Halo) are supported experimentally.
+It also works with [YouTube videos](#try-it-on-youtube) in your browser.
 
----
+<p align="center">
+  <img src="assets/menu-coast.png" width="896" alt="NPU FrameGen menu over a coastal racing illustration. Mode 2X, graph and FPS on.">
+  <br>
+  <sub>Live menu design rendered with the app’s shader over an AI-generated illustration. FPS and frame times are examples.</sub>
+</p>
 
-## Features
+## Performance at 13 W
 
-- **Native XDNA 2 `bfloat16` Optical Flow (`block0`, ~4.75 ms):** Runs `RIFE v4.25 Lite` (`rife_encode_384x224_ctx.onnx` + native `bfloat16` `rife_block0_384x224_ctx.onnx`, optional `rife_block1_384x224_ctx.onnx`).
-- **Low-Latency `EXP_AB` Pipeline:** Early `DO_NOT_WAIT` staging readback + Win32 Event `WaitForMultipleObjects` NPU wakeup + 2-slot refined flow (`flow_ref[0..2]`) + unified QPC `LastPresentTime` timeline (`S = t − D`).
-- **Universal 1:1 Thin HUD & Crosshair Lock:** High-frequency contrast detection (`t` vs `384×224` `td`) + ghost-copy suppression in `ps_warp` keeps 1–2 px crosshairs and thin HUD elements locked without per-game coordinates.
-- **Seamless Toggle Transitions:** Brief internal extrapolation bridge ramps lag smoothly on enable (`0.90 s`) and disable (`0.45 s`), avoiding abrupt visual snaps when toggling FG mid-motion.
-- **Zero-Injection Overlay:** Works on **Borderless / Windowed** games via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `Hardware: Independent Flip`). Standard Win32 `RegisterHotKey` (no `WH_KEYBOARD_LL` global keyboard hook).
-- **Unified Decoupled Fractional Clock:** Smooth pacing across 7 modes — **`2X` / `3X` / `4X` / `A60` / `A72` / `A90` / `A120`** — using Windows 11 High-Resolution Waitable Timers.
-- **True 0% Idle + 30 Hz Static Screen Throttle:** Releases DXGI Desktop Duplication when FG is OFF, and drops repeated `Present` calls to 30 Hz after 0.6 s of static screen (pause/menus/desktop).
-- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically loads/saves `MODE / GRAPH / FPS` per foreground game `.exe`.
-- **In-Game Overlay & Polish:**
-  - FPS pill (`real / out`) + Gamescope-style live frametime graph (adaptive colors relative to target output FPS).
-  - **6-row Gamepad Menu (`View + Menu` / `Alt + PageDown`):** `MODE`, `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
-  - **No console window**, single-instance guard, tensor shape validation, friendly startup/inference error dialogs, system tray icon, auto-discovery of `Microsoft.WinML.AMD.NPU.EP.Framework*`, and automatic resolution-switch recovery.
+In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, NPU FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile.
 
----
+| Frame generation | 1080p output | 900p output |
+|---|---:|---:|
+| Off | 42.1 FPS | 51.3 FPS |
+| **NPU FrameGen 2X** | **74.9 FPS** | **89.4 FPS** |
+| OptiScaler FSR FG 2X | 63.3 FPS | 79.5 FPS |
+| Lossless Scaling LSFG 3.0 2X | 58.2 FPS | 71.2 FPS |
+
+Across both resolutions, the estimated drop in the game’s own frame rate was **11–13%** with NPU FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game rate by dividing 2X output by two.
+
+<sub>NPU FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
+
+## What you need
+
+- **Windows 11** and an **AMD XDNA 2 NPU**. Tested on the ROG Xbox Ally X with the Ryzen AI Z2 Extreme.
+- The AMD NPU driver and the Windows ML AMD NPU Execution Provider.
+- A game in **Borderless Windowed** or **Windowed** mode, or a video playing in your browser.
+
+## Get started
+
+1. Open **Releases** on this GitHub project. Download the Windows x64 package. If the app and runtime ZIP are listed separately, download both from the same release.
+2. Extract the ZIP to a folder you can write to. Make sure `npu_fg.exe` is next to `onnxruntime.dll` and the `.onnx` files.
+3. Open your game or start a video. Double-click `npu_fg.exe`, then switch back to the game or browser.
+
+**Frame generation is already on.** Look for the FPS counter in the top-left corner.
+
+In a game, try a slow camera turn. At **40 captured FPS**, the default **2X** mode aims for **80 FPS** on screen. Press **Alt + Page Up** to turn frame generation off, then again to compare.
+
+## Try it on YouTube
+
+Play a video with a slow camera pan, like a drone shot over a city. Let the player controls fade away, then press **Alt + Page Up** to compare how smoothly the buildings move across the screen. No browser extension needed.
+
+Start with **2X**. If the white counter reads **30**, the app aims for **60 FPS** on screen. Playback speed stays the same.
+
+The white counter tracks screen updates, so it can differ from the video's own frame rate. A moving cursor or an animated page can change the reading.
 
 ## Controls
 
-| Action | Gamepad | Keyboard (No `Ctrl`!) | Legacy Keyboard |
-|---|---|---|---|
-| Toggle FrameGen ON / OFF | `View + R3` | **`Alt + PageUp`** | `Ctrl + Alt + S` |
-| Open / Close In-Game Menu | `View + Menu` | **`Alt + PageDown`** | `Ctrl + Alt + M` |
-| Quick 2× / 3× Mode | `View + D-Pad Down / Up` | — | `Ctrl + Alt + 2` / `3` |
-| 50/50 Split-Screen Comparison | Menu → `SPLIT` | — | `Ctrl + Alt + C` |
-| Quit | Tray → `Quit NPU-FG` | — | `Ctrl + Alt + Q` |
+![Hold View and press Menu to open settings. Hold View and click the right stick to toggle frame generation. Keyboard shortcuts are Alt + Page Down and Alt + Page Up.](assets/controller-shortcuts.svg)
 
-> **ROG Ally / Handheld Tip:** Bind your rear **M1 / M2** paddles in Armoury Crate SE to **`Alt + PageUp`** and **`Alt + PageDown`**. Because neither uses `Ctrl`, your character will not accidentally crouch when toggling FrameGen.
+**View** is the button with two overlapping rectangles, sometimes called **Select** or **Back**. **Menu** has three horizontal lines. Hold View and tap Menu to open settings.
 
----
+| D-pad ↑ ↓ | D-pad ← → or A | B |
+|:---:|:---:|:---:|
+| Select a row | Change the setting | Close the menu |
 
-## Requirements & Quick Start
+<details>
+<summary><strong>All shortcuts and tray controls</strong></summary>
 
-- **Hardware:** AMD Ryzen AI PC / Handheld with **XDNA 2 NPU** (tested on ROG Xbox Ally X).
-- **OS:** Windows 11 with **AMD NPU driver** and **Windows ML AMD NPU Execution Provider** (`Microsoft.WinML.AMD.NPU.EP.Framework`).
-- **Runtime files placed in a writable folder alongside `npu_fg.exe`:**
-  - `onnxruntime.dll` (ONNX Runtime 1.25.2+ WinML build)
-  - `rife_encode_384x224_ctx.onnx`
-  - `rife_block0_384x224_ctx.onnx` (native XDNA 2 `bfloat16`)
+| Action | Controller | Keyboard |
+|---|---|---|
+| Turn frame generation on or off | View + press the right stick | Alt + Page Up |
+| Open or close the menu | View + Menu | Alt + Page Down |
+| Switch to 2X or 3X | View + D-pad Down or Up | Ctrl + Alt + 2 or 3 |
+| Compare both views side by side | Choose **SPLIT** in the menu | Ctrl + Alt + C |
+| Quit the app | — | Ctrl + Alt + Q |
 
-### Quick Start
+Right-click the icon in the Windows system tray to toggle frame generation, open the menu or quit.
 
-1. Extract the release package into a writable folder (keep `npu_fg.exe`, `onnxruntime.dll`, and `rife_*_ctx.onnx` together).
-2. Launch your game in **Borderless Windowed** or **Windowed** mode.
-3. Run **`npu_fg.exe`** — on normal launch FrameGen starts **active** (`Alt + PageUp` / `View + R3` toggles it OFF/ON; `Alt + PageDown` / `View + Menu` opens the menu).
-   - To start quietly in the tray with FrameGen **OFF**, launch `npu_fg.exe --start-hidden` (this is also what `BOOT: ON` uses).
-4. Before moving or deleting the folder, turn **`BOOT: OFF`** in the menu and exit via Tray → **Quit NPU-FG** (or `Ctrl + Alt + Q`).
+</details>
 
-### Build from source
+**ROG Ally tip** — In Armoury Crate SE, map the rear buttons **M1** and **M2** to **Alt + Page Up** and **Alt + Page Down**. That gives you one button for frame generation and one for the menu.
 
-```bash
-cargo test --release --locked
+## FPS and frame times
+
+<p align="center">
+  <img src="assets/fps-coast.png" width="588" alt="Example overlay showing 40 captured FPS, 80 output FPS and a green frame-time graph with a yellow bump and a red spike.">
+</p>
+
+| In this example | What it means |
+|---|---|
+| **40** in white | The app captures 40 frames per second. |
+| **80** in green | The app outputs 80 frames per second, including generated frames. |
+| **Graph** | Each bar shows the time between output frames. A taller bar means a longer wait. Green is near or below the target, yellow is slower, and red marks a spike. |
+
+You can hide the counter and graph separately with **FPS** and **GRAPH** in the menu.
+
+## Which mode should I use?
+
+Start with **MODE** set to **2X**. For games, aim for at least **30 captured FPS**. Extra frames can make camera movement look smoother, but the game still processes input at its own pace.
+
+| Mode | What it does |
+|---|---|
+| **2X · 3X · 4X** | Targets a multiple of the captured frame rate, up to 120 FPS. |
+| **A60 · A72 · A90 · A120** | Targets a specific output rate. For example, A90 aims for 90 FPS as the game’s frame rate changes. |
+
+The app remembers your mode, FPS counter and graph preferences for each game.
+
+## Common questions
+
+**The FPS counter is high, but the controls feel slow. What helps?**
+
+Check the first number on the counter. If it’s below 30, try lowering the game’s graphics settings or render resolution. Fast turns can also show visual artifacts when the game’s frame rate is low.
+
+**I opened the app, but there’s no window.**
+
+The app runs in the system tray. Look under the hidden icons near the Windows clock. If you see the icon but no overlay, check that the game is in windowed or borderless mode and that **FG** and **FPS** are on in the menu.
+
+**The app reports an NPU startup error.**
+
+Check that the runtime ZIP is extracted and the files below are in the same folder. If they’re present, check your AMD NPU driver and the Windows ML provider (`Microsoft.WinML.AMD.NPU.EP.Framework`).
+
+```text
+npu_fg.exe
+onnxruntime.dll
+rife_encode_384x224_ctx.onnx
+rife_block0_384x224_ctx.onnx
+```
+
+**Can I use it in multiplayer games?**
+
+NPU FrameGen captures the screen and draws an overlay without injecting code into the game. Check your game’s rules for third-party overlays before using it online.
+
+<details>
+<summary><strong>Startup, updates and removal</strong></summary>
+
+- To start with Windows, enable **BOOT** in the menu. The app starts in the tray with frame generation off.
+- To update, quit the app and replace the app and runtime files together. Keep `npu_fg.cfg` and `npu_fg_profiles.ini` to preserve your settings.
+- To uninstall, turn off **BOOT**, quit the app and delete its folder.
+
+</details>
+
+<details>
+<summary><strong>Build from source</strong></summary>
+
+On Windows, run the following command from the project folder with Rust and the MSVC build tools installed.
+
+```powershell
 cargo build --release --locked
 ```
 
----
+Copy `target\release\npu_fg.exe` into the extracted runtime folder. The runtime files are distributed separately from the source code.
 
-## Troubleshooting & Notes
+To start in the tray with frame generation off, run this from the runtime folder.
 
-- **Game must be in Borderless Windowed or Windowed mode.** Exclusive Fullscreen bypasses DXGI Desktop Duplication.
-- **Recommended base framerate:** For comfortable input feel, aim for **30+ base FPS** (with FG enabled). Below ~22 FPS, heavy GPU-bound games may feel sluggish regardless of output FPS.
-- **Signing & Verification:** Pre-built `.exe` files are currently unsigned. Always download from the official GitHub Releases page, verify `SHA-256` checksums before running (do not run if the hash mismatches), or build locally from source with `cargo build --release --locked`.
-- **Anti-Cheat Disclaimer:** NPU FrameGen performs **no DLL injection** and **no game memory reads**, using only standard Windows APIs (`IDXGIOutputDuplication` + `RegisterHotKey`, no `WH_KEYBOARD_LL` hook). However, compatibility with kernel anti-cheats is **not guaranteed** — use in competitive multiplayer games at your own risk.
+```powershell
+.\npu_fg.exe --start-hidden
+```
 
----
+</details>
 
-## License & Third-Party Notices
+## License
 
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

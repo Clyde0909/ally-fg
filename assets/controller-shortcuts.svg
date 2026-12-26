@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="292" viewBox="0 0 1000 292" role="img" aria-labelledby="title description">
+  <title id="title">NPU FrameGen controller shortcuts</title>
+  <desc id="description">Hold View and press Menu to open settings. Hold View and click the right stick to turn frame generation on or off.</desc>
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#122434"/><stop offset=".52" stop-color="#0d1522"/><stop offset="1" stop-color="#10292b"/>
+    </linearGradient>
+    <linearGradient id="cap" x2="0" y2="1">
+      <stop stop-color="#445466"/><stop offset="1" stop-color="#1b2635"/>
+    </linearGradient>
+    <radialGradient id="stick">
+      <stop stop-color="#142132"/><stop offset=".8" stop-color="#253346"/><stop offset="1" stop-color="#455365"/>
+    </radialGradient>
+  </defs>
+  <rect width="1000" height="292" rx="22" fill="url(#panel)"/>
+  <path d="M500 30v232" stroke="#354250"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" fill="#f3f8ff">
+    <g font-weight="700" font-size="29">
+      <text x="250" y="46" fill="#75deff">Open the menu</text>
+      <text x="750" y="46" fill="#66f4bd">Turn FrameGen on or off</text>
+    </g>
+    <g transform="translate(158 119)">
+      
+      <circle cy="4" r="44" fill="#060b14"/>
+      <circle r="42" stroke="#718195" fill="url(#cap)" stroke-width="1.5"/>
+      <circle r="35" stroke="#73899c" stroke-opacity=".35" fill="#172333"/>
+    
+      <path d="M-9 5h-10v-19H6v7" stroke="#f1f8ff" stroke-width="3.5" fill="none" stroke-linejoin="round"/>
+      <rect x="-7" y="-5" width="25" height="19" rx="1" fill="none" stroke="#f1f8ff" stroke-width="3.5"/>
+    </g>
+    <path transform="translate(250 119)" d="M-11 0h22M0-11v22" stroke-width="3.5" stroke-linecap="round" stroke="#75deff"/>
+    <g transform="translate(342 119)">
+      <circle cy="4" r="44" fill="#060b14"/>
+      <circle r="42" stroke="#718195" fill="url(#cap)" stroke-width="1.5"/>
+      <circle r="35" stroke="#73899c" stroke-opacity=".35" fill="#172333"/>
+    </g>
+    <path d="M327 108h30m-30 11h30m-30 11h30" fill="none" stroke="#f1f8ff" stroke-width="4" stroke-linecap="round"/>
+    <g transform="translate(647 119)">
+      
+      <circle cy="4" r="44" fill="#060b14"/>
+      <circle r="42" stroke="#718195" fill="url(#cap)" stroke-width="1.5"/>
+      <circle r="35" stroke="#73899c" stroke-opacity=".35" fill="#172333"/>
+    
+      <path d="M-9 5h-10v-19H6v7" stroke="#f1f8ff" stroke-width="3.5" fill="none" stroke-linejoin="round"/>
+      <rect x="-7" y="-5" width="25" height="19" rx="1" fill="none" stroke="#f1f8ff" stroke-width="3.5"/>
+    </g>
+    <path transform="translate(739 119)" d="M-11 0h22M0-11v22" stroke-width="3.5" stroke-linecap="round" stroke="#66f4bd"/>
+    <g transform="translate(831 119)">
+      <circle r="48" fill="#070e18" stroke="#506275" stroke-width="2"/>
+      <circle r="41" fill="url(#stick)" stroke="#66f4bd" stroke-width="2.5"/>
+      <circle r="34" fill="none" stroke="#718195" stroke-dasharray="2 4" stroke-width="4"/>
+      <text y="8" fill="#f2ffff" font-size="24" font-weight="700">R3</text>
+    </g>
+    <g font-size="21" font-weight="600">
+      <text x="158" y="200">Hold View</text><text x="342" y="200">Press Menu</text>
+      <text x="647" y="200">Hold View</text><text x="831" y="200">Click right stick</text>
+    </g>
+    <g font-size="19" fill="#c6d6e6">
+      <rect x="149" y="222" width="202" height="45" rx="10" fill="#192b3c" stroke="#385266"/>
+      <rect x="649" y="222" width="202" height="45" rx="10" fill="#172e35" stroke="#345459"/>
+      <text x="250" y="251">Alt + Page Down</text><text x="750" y="251">Alt + Page Up</text>
+    </g>
+  </g>
+</svg>
