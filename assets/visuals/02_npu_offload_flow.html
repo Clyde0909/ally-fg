@@ -22,11 +22,24 @@
     margin-bottom: 24px;
   }
   svg { display: block; width: 888px; height: 300px; }
+
+  @media (prefers-color-scheme: dark) {
+    html, body { background: #0d1117; }
+    body, h1 { color: #f0f6fc; }
+    text[fill="#111111"] { fill: #f0f6fc; }
+    text[fill="#575B5F"] { fill: #b6c2cf; }
+    [stroke="#D8DCE0"] { stroke: #485563; }
+    [stroke="#0A7C66"] { stroke: #49dfc2; }
+    [fill="#0A7C66"] { fill: #49dfc2; }
+    [fill="#F2F4F7"] { fill: #212b37; }
+    [stroke="#B8BEC5"] { stroke: #8c9298; }
+    text[fill="#FFFFFF"], text[fill="#D5F2EB"] { fill: #072a29; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU</h1>
+  <h1>How Ally FrameGen shares the work between the GPU and NPU</h1>
   <svg viewBox="0 0 888 300" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -38,11 +51,11 @@
     </defs>
 
     <!-- TOP LANE: Traditional GPU FrameGen -->
-    <text x="0" y="20" font-size="13.5" font-weight="600" fill="#575B5F">Traditional GPU frame generation</text>
-    <text x="888" y="20" text-anchor="end" font-size="12.5" fill="#575B5F">Base FPS drops 23% to 31% at 13 W</text>
+    <text x="0" y="20" font-size="13.5" font-weight="600" fill="#575B5F">GPU-based frame generation</text>
+    <text x="888" y="20" text-anchor="end" font-size="12.5" fill="#575B5F">OptiScaler and Lossless Scaling in our 13 W test</text>
 
     <!-- Single contested iGPU track -->
-    <text x="0" y="64" font-size="11.5" font-weight="600" fill="#8C9298">Radeon 890M iGPU</text>
+    <text x="0" y="64" font-size="11.5" font-weight="600" fill="#575B5F">Radeon 890M iGPU</text>
     <rect x="136" y="42" width="168" height="36" fill="none" stroke="#B8BEC5" stroke-width="1.3"/>
     <text x="220" y="64" text-anchor="middle" font-size="13" fill="#111111">Game rendering</text>
 
@@ -56,14 +69,14 @@
     <rect x="620" y="42" width="144" height="36" fill="none" stroke="#B8BEC5" stroke-width="1.3"/>
     <text x="692" y="64" text-anchor="middle" font-size="13" fill="#575B5F">120 Hz VRR display</text>
 
-    <text x="462" y="96" text-anchor="middle" font-size="11.5" fill="#575B5F">Game and neural flow compete for the same 13 W iGPU budget</text>
+    <text x="462" y="96" text-anchor="middle" font-size="11.5" fill="#575B5F">The game and frame generation share the same GPU.</text>
 
     <!-- Quiet divider -->
     <line x1="0" y1="122" x2="888" y2="122" stroke="#D8DCE0" stroke-width="1"/>
 
     <!-- BOTTOM LANE: Ally FrameGen (Parallel NPU) -->
     <text x="0" y="152" font-size="13.5" font-weight="600" fill="#111111">Ally FrameGen (XDNA 2 NPU)</text>
-    <text x="888" y="152" text-anchor="end" font-size="12.5" font-weight="600" fill="#0A7C66">Base FPS drops 11% to 13% at 13 W</text>
+    <text x="888" y="152" text-anchor="end" font-size="12.5" font-weight="600" fill="#0A7C66">The NPU estimates motion while the GPU renders the game.</text>
 
     <!-- Row A: iGPU -->
     <text x="0" y="198" font-size="11.5" font-weight="600" fill="#575B5F">Radeon 890M iGPU</text>
@@ -80,14 +93,14 @@
 
     <!-- Warp + HUD lock -->
     <rect x="562" y="176" width="164" height="36" fill="none" stroke="#0A7C66" stroke-width="1.6"/>
-    <text x="644" y="193" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">FP16 warp + HUD lock</text>
-    <text x="644" y="207" text-anchor="middle" font-size="10.5" fill="#575B5F">1:1 crosshair protection</text>
+    <text x="644" y="193" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">Frame synthesis</text>
+    <text x="644" y="207" text-anchor="middle" font-size="10.5" fill="#575B5F">Static HUD protection</text>
 
     <line x1="726" y1="194" x2="764" y2="194" stroke="#0A7C66" stroke-width="1.5" marker-end="url(#arr-teal)"/>
 
     <rect x="772" y="176" width="116" height="36" fill="none" stroke="#0A7C66" stroke-width="1.6"/>
     <text x="830" y="193" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">120 Hz VRR</text>
-    <text x="830" y="207" text-anchor="middle" font-size="10.5" fill="#0A7C66">Indep. Flip</text>
+    <text x="830" y="207" text-anchor="middle" font-size="10.5" fill="#0A7C66">Display</text>
 
     <!-- Row B: Dedicated XDNA 2 NPU -->
     <text x="0" y="266" font-size="11.5" font-weight="600" fill="#0A7C66">AMD XDNA 2 NPU</text>
@@ -96,8 +109,8 @@
     <path d="M 415 212 L 415 262 L 444 262" fill="none" stroke="#0A7C66" stroke-width="1.5" marker-end="url(#arr-teal)"/>
 
     <rect x="452" y="242" width="192" height="40" fill="#0A7C66"/>
-    <text x="548" y="260" text-anchor="middle" font-size="13" font-weight="600" fill="#FFFFFF">RIFE v4.25 bfloat16 flow</text>
-    <text x="548" y="275" text-anchor="middle" font-size="11" fill="#D5F2EB">~4.8 ms · runs in parallel</text>
+    <text x="548" y="260" text-anchor="middle" font-size="13" font-weight="600" fill="#FFFFFF">Motion estimation</text>
+    <text x="548" y="275" text-anchor="middle" font-size="11" fill="#D5F2EB">RIFE v4.25 · bfloat16</text>
 
     <!-- Arrow up from NPU into Warp -->
     <path d="M 644 242 L 644 220" fill="none" stroke="#0A7C66" stroke-width="1.5" marker-end="url(#arr-teal)"/>

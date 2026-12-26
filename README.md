@@ -109,20 +109,30 @@ The white counter tracks screen updates, so it can differ from the video's own f
 
 ## Performance at 13 W
 
-In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile, while cutting base-FPS loss by more than half compared to GPU frame generation.
+On the **ROG Xbox Ally X** in 13 W Silent mode, Ally FrameGen 2X raised the displayed frame rate in *Death Stranding Director’s Cut* from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p**.
+
+Across both resolutions, the game’s own frame rate dropped by an estimated **11–13%** with Ally FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game’s frame rate by dividing the 2X output by two.
 
 <p align="center">
-  <img src="assets/visuals/01_benchmark_13w.png" width="840" alt="NPU offloading delivers higher 2X output and lower base-FPS cost at 13 W">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/visuals/01_benchmark_13w-dark.png">
+    <img src="assets/visuals/01_benchmark_13w.png" width="840" alt="2X output at 1080p and 900p, respectively. Ally FrameGen reached 74.9 and 89.4 FPS, OptiScaler reached 63.3 and 79.5 FPS, and Lossless Scaling reached 58.2 and 71.2 FPS.">
+  </picture>
 </p>
 
-<sub>Ally FrameGen v0.4.3 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
+<sub>Ally FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
 
 ## How it works
 
-Traditional frame generators run optical flow on the same iGPU that renders the game. At 13 W on a handheld, that contention costs 23% to 31% of your base frame rate. Ally FrameGen moves neural motion estimation onto the dedicated **AMD XDNA 2 NPU** (`RIFE v4.25 bfloat16`, ~4.8 ms) so it runs in parallel with the game, leaving the Radeon 890M to handle capture, lightweight FP16 warping, and 1:1 crosshair protection.
+When the GPU handles both the game and frame generation, it has less time to render each game frame. That matters most when you’re playing at low power.
+
+Ally FrameGen uses the **AMD XDNA 2 NPU** to track how objects move between frames while the GPU keeps rendering the game. The GPU then uses that motion data to draw extra frames. It also checks for fine details that stay in place, like a crosshair, to help keep them steady.
 
 <p align="center">
-  <img src="assets/visuals/02_npu_offload_flow.png" width="820" alt="Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/visuals/02_npu_offload_flow-dark.png">
+    <img src="assets/visuals/02_npu_offload_flow.png" width="840" alt="The GPU captures game frames and sends them to the NPU for motion estimation. The GPU uses that motion data to draw intermediate frames.">
+  </picture>
 </p>
 
 ## Common questions
