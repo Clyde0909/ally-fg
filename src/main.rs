@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -16,11 +16,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, SetThreadPriority, SetWaitableTimer,
-    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, OpenProcess,
+    QueryFullProcessImageNameW, SetEvent, SetPriorityClass, SetThreadPriority, SetWaitableTimer,
+    WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+    HIGH_PRIORITY_CLASS, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -326,9 +328,22 @@ float4 sample_flow_bilateral(float2 uv, float3 center_col) {
     return acc / wsum;
 }
 
-// Ultra-lightweight pixel shader for Real Frame B (t=1.0): single early-out skips HUD on 97% of pixels!
+// Ultra-lightweight pixel shader for Real Frame A (uMode==2) or B (uMode==1) with identical CAS parity!
 float4 ps_copy(VSOut i) : SV_TARGET {
-    float3 out_col = t1.Sample(samp, i.uv).rgb;
+    bool use_t0 = (uMode == 2);
+    float3 out_col = use_t0 ? t0.Sample(samp, i.uv).rgb : t1.Sample(samp, i.uv).rgb;
+    if ((uFlags & 4) != 0 && (uFlags & 2) != 0 && (uSplit == 0 || i.uv.x <= 0.5)) {
+        float2 px = 1.0 / uRes;
+        float3 n = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( 0.0, -px.y))).rgb : t1.Sample(samp, saturate(i.uv + float2( 0.0, -px.y))).rgb;
+        float3 s = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( 0.0,  px.y))).rgb : t1.Sample(samp, saturate(i.uv + float2( 0.0,  px.y))).rgb;
+        float3 w = use_t0 ? t0.Sample(samp, saturate(i.uv + float2(-px.x,  0.0))).rgb : t1.Sample(samp, saturate(i.uv + float2(-px.x,  0.0))).rgb;
+        float3 e = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( px.x,  0.0))).rgb : t1.Sample(samp, saturate(i.uv + float2( px.x,  0.0))).rgb;
+        float3 mn = min(out_col, min(min(n, s), min(w, e)));
+        float3 mx = max(out_col, max(max(n, s), max(w, e)));
+        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 0.001));
+        float3 wt = -0.145 * sqrt(amp);
+        out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
+    }
     if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
@@ -930,10 +945,12 @@ fn main() {
         timeBeginPeriod(1);
     }
 
-    // 1. Spawn dedicated XDNA 2 NPU Worker Thread with (gen, frame_id) pair tagging & recycled compact buffers
+    // 1. Spawn dedicated XDNA 2 NPU Worker Thread with (gen, frame_id) pair tagging & zero-latency Event wakeup!
     let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<i16>, Vec<u8>)>(1);
     let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
     let (tx_init, rx_init) = mpsc::sync_channel::<Result<(), String>>(1);
+    let npu_event = unsafe { CreateEventW(None, false, false, None).ok() };
+    let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
 
     let base_dir = app_dir();
     let ort_dll = find_ort_dll(&base_dir);
@@ -994,6 +1011,9 @@ fn main() {
             };
             if tx_out.send(msg).is_err() {
                 break;
+            }
+            if npu_event_raw != 0 {
+                unsafe { let _ = SetEvent(HANDLE(npu_event_raw as *mut c_void)); }
             }
         }
     });
@@ -1141,10 +1161,27 @@ fn main() {
         device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s)).unwrap();
         s.unwrap()
     });
+    let mut qpc_freq_i: i64 = 1;
+    let mut qpc_origin_i: i64 = 0;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut qpc_freq_i);
+        let _ = QueryPerformanceCounter(&mut qpc_origin_i);
+    }
+    let qpc_freq = (qpc_freq_i.max(1)) as f64;
+    let qpc_now_s = || -> f64 {
+        let mut c: i64 = 0;
+        unsafe { let _ = QueryPerformanceCounter(&mut c); }
+        (c - qpc_origin_i) as f64 / qpc_freq
+    };
+    let qpc_raw_to_s = |raw: i64| -> f64 {
+        (raw - qpc_origin_i) as f64 / qpc_freq
+    };
+
     let t_init_ring = Instant::now();
     let mut ring_id: [u64; 4] = [0; 4];
     let mut ring_gen: [u64; 4] = [0; 4];
     let mut ring_t: [Instant; 4] = [t_init_ring; 4];
+    let mut ring_qpc_s: [f64; 4] = [0.0; 4];
     let mut ring_wr: usize = 0;
 
     let stage_tex: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
@@ -1160,8 +1197,11 @@ fn main() {
     let mut active_slot_a: usize = 0;
     let mut active_slot_b: usize = 0;
     let mut active_id_b: u64 = 0;
-    let mut active_t_a: Instant = t_init_ring;
-    let mut active_t_b: Instant = t_init_ring;
+    let mut active_qpc_a: f64 = 0.0;
+    let mut active_qpc_b: f64 = 0.0;
+    let mut ema_pipe_s: f64 = 0.016;
+    let mut lag_d_s: f64 = 0.040;
+    let mut last_scene_s: f64 = 0.0;
     let mut has_uploaded_flow: bool = false;
     let mut flow_fresh: bool = false;
     let mut is_idle_static: bool = false;
@@ -1268,11 +1308,18 @@ fn main() {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x001F0003).ok()
     };
 
-    let sleep_hr = |dur: Duration| {
+    let sleep_hr = |dur: Duration, wake_on_npu: bool| {
         if let Some(h) = hi_timer {
             let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
             unsafe {
                 if SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() {
+                    if wake_on_npu {
+                        if let Some(ev) = npu_event {
+                            let handles = [h, ev];
+                            WaitForMultipleObjects(&handles, false, INFINITE);
+                            return;
+                        }
+                    }
                     WaitForSingleObject(h, INFINITE);
                     return;
                 }
@@ -1545,6 +1592,7 @@ fn main() {
         // Acquire next desktop frame: 0ms non-blocking so the unified fractional clock NEVER stalls or drops game frames!
         let acq_timeout = 0u32;
         let mut acquired_slot: usize = 0;
+        let mut acquired_qpc_raw: i64 = 0;
         let acquired = unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
@@ -1556,6 +1604,7 @@ fn main() {
             if hr.is_ok() {
                 let has_new_pixels = info.AccumulatedFrames > 0;
                 if has_new_pixels {
+                    acquired_qpc_raw = info.LastPresentTime;
                     if let Some(r) = res {
                         let src_tex: ID3D11Texture2D = r.cast().unwrap();
                         let mut sd = D3D11_TEXTURE2D_DESC::default();
@@ -1650,6 +1699,14 @@ fn main() {
 
         if acquired {
             let now = Instant::now();
+            let now_qpc = qpc_now_s();
+            let src_qpc = if acquired_qpc_raw > 0 {
+                let lp = qpc_raw_to_s(acquired_qpc_raw);
+                let age = now_qpc - lp;
+                if age >= 0.0 && age < 0.200 { lp } else { now_qpc }
+            } else {
+                now_qpc
+            };
             let dt = now.duration_since(last_cap).as_secs_f64().clamp(0.008, 0.100);
             ema_dt_s = ema_dt_s * 0.78 + dt * 0.22;
             last_cap = now;
@@ -1659,11 +1716,12 @@ fn main() {
             ring_id[acquired_slot] = real_frames;
             ring_gen[acquired_slot] = capture_gen;
             ring_t[acquired_slot] = now;
+            ring_qpc_s[acquired_slot] = src_qpc;
             if !active {
                 active_slot_a = acquired_slot;
                 active_slot_b = acquired_slot;
-                active_t_a = now;
-                active_t_b = now;
+                active_qpc_a = src_qpc;
+                active_qpc_b = src_qpc;
             }
 
             if active {
@@ -1719,8 +1777,8 @@ fn main() {
                             active_slot_a = sb;
                             active_slot_b = sb;
                             active_id_b = res.pair_b;
-                            active_t_a = ring_t[sb];
-                            active_t_b = ring_t[sb];
+                            active_qpc_a = ring_qpc_s[sb];
+                            active_qpc_b = ring_qpc_s[sb];
                             pair_start = Instant::now();
                         }
                     } else if let (Some(sa), Some(sb)) = (find_slot(res.gen, res.pair_a), find_slot(res.gen, res.pair_b)) {
@@ -1773,8 +1831,12 @@ fn main() {
                             active_slot_a = sa;
                             active_slot_b = sb;
                             active_id_b = res.pair_b;
-                            active_t_a = ring_t[sa];
-                            active_t_b = ring_t[sb];
+                            active_qpc_a = ring_qpc_s[sa];
+                            active_qpc_b = ring_qpc_s[sb];
+                            let pipe_s = (qpc_now_s() - active_qpc_b).clamp(0.005, 0.100);
+                            ema_pipe_s = ema_pipe_s * 0.85 + pipe_s * 0.15;
+                            let target_d = (ema_dt_s + ema_pipe_s + 0.002).clamp(0.015, 0.160);
+                            lag_d_s = if has_uploaded_flow { lag_d_s * 0.95 + target_d * 0.05 } else { target_d };
                             pair_start = Instant::now();
                             has_uploaded_flow = true;
                             flow_fresh = true;
@@ -1861,11 +1923,25 @@ fn main() {
                 graph_ring.copy_within(1..64, 0);
                 graph_ring[63] = ft_ms;
 
-                // Exact fractional phase [0.0 .. 1.0] using real pair duration (t_b - t_a)!
-                let real_pair_dt = active_t_b.saturating_duration_since(active_t_a).as_secs_f64();
-                let pair_dt = if real_pair_dt > 0.004 && real_pair_dt < 0.120 { real_pair_dt } else { ema_dt_s };
-                let alpha = (now.duration_since(pair_start).as_secs_f64() / pair_dt).clamp(0.0, 1.0) as f32;
-                let mode = if !active || is_idle_static || last_scene_cut || !flow_fresh || alpha >= 0.96 { 1 } else { 0 };
+                // Unified QPC Scene Timeline (S = t_now - D): continuous angular motion across uneven UE5 frames!
+                let now_s = qpc_now_s();
+                let real_pair_dt = (active_qpc_b - active_qpc_a).max(0.0);
+                let alpha = if real_pair_dt > 0.004 && real_pair_dt < 0.120 {
+                    let s_raw = now_s - lag_d_s;
+                    let s_mono = if s_raw < last_scene_s && (last_scene_s - s_raw) < 0.012 { last_scene_s } else { s_raw };
+                    last_scene_s = s_mono;
+                    ((s_mono - active_qpc_a) / real_pair_dt).clamp(0.0, 1.0) as f32
+                } else {
+                    (now.duration_since(pair_start).as_secs_f64() / ema_dt_s).clamp(0.0, 1.0) as f32
+                };
+                // Exact boundary handling: alpha<=0.04 -> crisp t0 (mode=2), alpha>=0.96 -> crisp t1 (mode=1), both with CAS parity!
+                let mode = if !active || is_idle_static || last_scene_cut || !flow_fresh || alpha >= 0.96 {
+                    1
+                } else if alpha <= 0.04 {
+                    2
+                } else {
+                    0
+                };
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
@@ -1873,7 +1949,7 @@ fn main() {
                     | (if autostart_on { 16 } else { 0 });
 
                 if active {
-                    let age_a = now.duration_since(active_t_a).as_secs_f64() * 1000.0;
+                    let age_a = (now_s - active_qpc_a) * 1000.0;
                     let span = real_pair_dt * 1000.0;
                     let scene_age = (age_a - (alpha as f64) * span).max(0.0);
                     scene_age_sum += scene_age;
@@ -1886,7 +1962,7 @@ fn main() {
                     ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                     ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
                     ctx.RSSetViewports(Some(&[vp_full]));
-                    ctx.PSSetShader(if mode == 1 { &ps_copy } else { &ps_warp }, None);
+                    ctx.PSSetShader(if mode != 0 { &ps_copy } else { &ps_warp }, None);
                     ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[
                         Some(srv_ring[active_slot_a].clone()), Some(srv_ring[active_slot_b].clone()),
@@ -1943,20 +2019,20 @@ fn main() {
                 }
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
-                // In EXP_A / EXP_AB, wake at most every 2ms so we catch NPU/staging completion promptly!
-                let cap_sleep = if pipeline_mode >= 1 && (in_flight || (pipeline_mode == 2 && (stage_pending[0] || stage_pending[1]))) {
+                let waiting_stage = pipeline_mode == 2 && (stage_pending[0] || stage_pending[1]) && !in_flight;
+                let cap_sleep = if waiting_stage {
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(2))
                 } else {
                     rem.saturating_sub(Duration::from_micros(300))
                 };
                 if rem > Duration::from_micros(600) {
-                    sleep_hr(cap_sleep);
+                    sleep_hr(cap_sleep, pipeline_mode >= 1 && in_flight);
                 } else {
                     std::hint::spin_loop();
                 }
             }
         } else if !acquired {
-            sleep_hr(Duration::from_millis(2));
+            sleep_hr(Duration::from_millis(2), pipeline_mode >= 1 && in_flight);
         }
     }
 
@@ -1979,6 +2055,8 @@ fn main() {
         for &(id, _) in &hotkeys {
             let _ = UnregisterHotKey(hwnd, id);
         }
+        if let Some(h) = hi_timer { let _ = CloseHandle(h); }
+        if let Some(ev) = npu_event { let _ = CloseHandle(ev); }
         remove_tray_icon(hwnd);
         let _ = DestroyWindow(hwnd);
         timeEndPeriod(1);
