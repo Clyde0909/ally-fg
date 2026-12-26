@@ -532,8 +532,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 PENDING_ACTION.store(1, Ordering::Relaxed);
             } else if ev == WM_RBUTTONUP {
                 if let Ok(hmenu) = CreatePopupMenu() {
-                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_TOGGLE, w!("Toggle FG (View+R3)"));
-                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_MENU, w!("Open Menu (View+Menu)"));
+                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_TOGGLE, w!("Toggle FG (Alt+PgUp / View+R3)"));
+                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_MENU, w!("Open Menu (Alt+PgDn / View+Menu)"));
                     let boot_flags = MF_STRING | if AUTOSTART_STATE.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
                     let _ = AppendMenuW(hmenu, boot_flags, IDM_TRAY_BOOT, w!("Start at Windows Boot"));
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
@@ -550,8 +550,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_HOTKEY => {
             let id = wparam.0 as u32;
-            if (1..=6).contains(&id) {
-                PENDING_ACTION.store(id, Ordering::Relaxed);
+            let action = match id {
+                1..=6 => id,
+                11 => 1, // Alt+PageUp = Toggle FG
+                16 => 6, // Alt+PageDown = In-game Menu
+                _ => 0,
+            };
+            if action != 0 {
+                PENDING_ACTION.store(action, Ordering::Relaxed);
             }
             LRESULT(0)
         }
@@ -1409,24 +1415,27 @@ fn main() {
     };
 
     // Register standard Win32 global hotkeys (zero WH_KEYBOARD_LL hook -> cleaner & anti-cheat friendly!)
-    let hotkeys: [(i32, u32); 6] = [
-        (1, b'S' as u32), // Ctrl+Alt+S = Toggle FG
-        (2, b'2' as u32), // Ctrl+Alt+2 = 2X
-        (3, b'3' as u32), // Ctrl+Alt+3 = 3X
-        (4, b'Q' as u32), // Ctrl+Alt+Q = Quit
-        (5, b'C' as u32), // Ctrl+Alt+C = Split compare
-        (6, b'M' as u32), // Ctrl+Alt+M = In-game Menu
+    let hk_ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let hk_alt = MOD_ALT | MOD_NOREPEAT;
+    let hotkeys = [
+        (1, hk_ctrl_alt, b'S' as u32), // Ctrl+Alt+S = Toggle FG
+        (2, hk_ctrl_alt, b'2' as u32), // Ctrl+Alt+2 = 2X
+        (3, hk_ctrl_alt, b'3' as u32), // Ctrl+Alt+3 = 3X
+        (4, hk_ctrl_alt, b'Q' as u32), // Ctrl+Alt+Q = Quit
+        (5, hk_ctrl_alt, b'C' as u32), // Ctrl+Alt+C = Split compare
+        (6, hk_ctrl_alt, b'M' as u32), // Ctrl+Alt+M = In-game Menu
+        (11, hk_alt, 0x21),            // Alt+PageUp (VK_PRIOR) = Toggle FG (no Ctrl -> no in-game crouch!)
+        (16, hk_alt, 0x22),            // Alt+PageDown (VK_NEXT) = In-game Menu
     ];
-    let hk_mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let mut hk_ok = 0usize;
     unsafe {
-        for &(id, vk) in &hotkeys {
-            if RegisterHotKey(hwnd, id, hk_mods, vk).is_ok() {
+        for &(id, mods, vk) in &hotkeys {
+            if RegisterHotKey(hwnd, id, mods, vk).is_ok() {
                 hk_ok += 1;
             }
         }
     }
-    eprintln!("[NPU-FG] Registered {hk_ok}/{} Win32 hotkeys (no WH_KEYBOARD_LL hook)", hotkeys.len());
+    eprintln!("[NPU-FG] Registered {hk_ok}/{} Win32 hotkeys (Alt+PgUp=toggle, Alt+PgDn=menu, no WH_KEYBOARD_LL)", hotkeys.len());
 
     eprintln!("[NPU-FG] v3.0 LIVE (mode={mode_idx}, hidden={start_hidden}, View+Menu=menu, View+R3=toggle) for {duration_s}s at {width}x{height}!");
 
@@ -2277,7 +2286,7 @@ fn main() {
     }
 
     unsafe {
-        for &(id, _) in &hotkeys {
+        for &(id, _, _) in &hotkeys {
             let _ = UnregisterHotKey(hwnd, id);
         }
         if let Some(h) = hi_timer { let _ = CloseHandle(h); }
