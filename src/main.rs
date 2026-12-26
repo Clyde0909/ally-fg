@@ -745,6 +745,7 @@ struct NpuResult {
     mask_u8: Vec<u8>,
     npu_ms: f64,
     done_at: Instant,
+    error: Option<String>,
 }
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -752,10 +753,6 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn cfg_path() -> PathBuf {
     app_dir().join("npu_fg.cfg")
-}
-
-fn autostart_vbs_path() -> PathBuf {
-    app_dir().join("run_autostart.vbs")
 }
 
 fn is_autostart_enabled() -> bool {
@@ -772,13 +769,8 @@ fn set_autostart(enable: bool) -> bool {
     use std::os::windows::process::CommandExt;
     if enable {
         let exe = std::env::current_exe().unwrap_or_else(|_| app_dir().join("npu_fg.exe"));
-        let vbs = autostart_vbs_path();
-        let vbs_content = format!(
-            "CreateObject(\"WScript.Shell\").Run \"\"\"{}\"\" --start-hidden\", 0, False\r\n",
-            exe.to_string_lossy()
-        );
-        let _ = std::fs::write(&vbs, vbs_content);
-        let val = format!("wscript.exe \"{}\"", vbs.to_string_lossy());
+        // GUI subsystem binary runs without a console window, so launch directly (no VBS needed!)
+        let val = format!("\"{}\" --start-hidden", exe.to_string_lossy());
         let _ = std::process::Command::new("reg.exe")
             .args(["add", RUN_KEY, "/v", "NPU_FG", "/t", "REG_SZ", "/d", &val, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -788,6 +780,7 @@ fn set_autostart(enable: bool) -> bool {
             .args(["delete", RUN_KEY, "/v", "NPU_FG", "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+        let _ = std::fs::remove_file(app_dir().join("run_autostart.vbs"));
     }
     is_autostart_enabled()
 }
@@ -804,11 +797,8 @@ fn profiles_path() -> PathBuf {
     app_dir().join("npu_fg_profiles.ini")
 }
 
-fn load_profiles() -> BTreeMap<String, ProfileCfg> {
+fn parse_profiles_str(txt: &str) -> BTreeMap<String, ProfileCfg> {
     let mut map = BTreeMap::new();
-    let Ok(txt) = std::fs::read_to_string(profiles_path()) else {
-        return map;
-    };
     let mut cur_key: Option<String> = None;
     let mut cur_cfg = ProfileCfg {
         mode_idx: 0,
@@ -847,6 +837,13 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
         map.insert(k, cur_cfg);
     }
     map
+}
+
+fn load_profiles() -> BTreeMap<String, ProfileCfg> {
+    let Ok(txt) = std::fs::read_to_string(profiles_path()) else {
+        return BTreeMap::new();
+    };
+    parse_profiles_str(&txt)
 }
 
 fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
@@ -1002,7 +999,7 @@ fn main() {
                 i += 1;
             }
             "--mode" if i + 1 < args.len() => {
-                let m = args[i + 1].parse::<i32>().unwrap_or(mode_idx).clamp(0, 4);
+                let m = args[i + 1].parse::<i32>().unwrap_or(mode_idx).clamp(0, 6);
                 mode_idx = m;
                 mode_override = Some(m);
                 i += 1;
@@ -1026,7 +1023,7 @@ fn main() {
     // 1. Spawn dedicated XDNA 2 NPU Worker Thread with (gen, frame_id) pair tagging & zero-latency Event wakeup!
     let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<i16>, Vec<u8>)>(1);
     let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
-    let (tx_init, rx_init) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (tx_init, rx_init) = mpsc::sync_channel::<Result<bool, String>>(1);
     let npu_event = unsafe { CreateEventW(None, false, false, None).ok() };
     let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
 
@@ -1053,7 +1050,7 @@ fn main() {
         let mut npu = match res {
             Ok(e) => {
                 eprintln!("[NPU] Pre-compiled XDNA 2 EP Context (enc+b0+b1 native 192x112) ready in {:.2}s!", t_init.elapsed().as_secs_f64());
-                let _ = tx_init.send(Ok(()));
+                let _ = tx_init.send(Ok(e.has_b1));
                 e
             }
             Err(err) => {
@@ -1063,7 +1060,10 @@ fn main() {
         };
         while let Ok((gen, frame_id, bgra, mut flow_buf, mut mask_buf)) = rx_in.recv() {
             let t0 = Instant::now();
-            let ready = npu.process_frame(gen, frame_id, &bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)).unwrap_or(false);
+            let (ready, err_opt) = match npu.process_frame(gen, frame_id, &bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)) {
+                Ok(r) => (r, None),
+                Err(e) => (false, Some(e)),
+            };
             let done_at = Instant::now();
             let npu_ms = done_at.duration_since(t0).as_secs_f64() * 1000.0;
             if ready && !npu.last_is_static {
@@ -1086,6 +1086,7 @@ fn main() {
                 mask_u8: mask_buf,
                 npu_ms,
                 done_at,
+                error: err_opt,
             };
             if tx_out.send(msg).is_err() {
                 break;
@@ -1095,8 +1096,8 @@ fn main() {
             }
         }
     });
-    match rx_init.recv() {
-        Ok(Ok(())) => {}
+    let has_b1_model = match rx_init.recv() {
+        Ok(Ok(has_b1)) => has_b1,
         Ok(Err(err)) => {
             eprintln!("[NPU-FG] Startup error: {err}");
             show_msg_box(
@@ -1113,6 +1114,9 @@ fn main() {
             show_msg_box("NPU FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
             return;
         }
+    };
+    if !has_b1_model {
+        USE_BLOCK1.store(false, Ordering::Relaxed);
     }
 
     // 2. Create D3D11 Device + DXGI Desktop Duplication (keep adapter for clean re-enum on mode switch!)
@@ -1478,7 +1482,8 @@ fn main() {
     }
     eprintln!("[NPU-FG] Registered {hk_ok}/{} Win32 hotkeys (Alt+PgUp=toggle, Alt+PgDn=menu, no WH_KEYBOARD_LL)", hotkeys.len());
 
-    eprintln!("[NPU-FG] v3.0 LIVE (mode={mode_idx}, hidden={start_hidden}, View+Menu=menu, View+R3=toggle) for {duration_s}s at {width}x{height}!");
+    eprintln!("[NPU-FG] v{} LIVE (mode={mode_idx}, hidden={start_hidden}, has_b1={has_b1_model}, Alt+PgUp=toggle, Alt+PgDn=menu) for {duration_s}s at {width}x{height}!", env!("CARGO_PKG_VERSION"));
+    let mut npu_err_streak: u32 = 0;
 
     let mut should_quit = false;
     loop {
@@ -1497,10 +1502,10 @@ fn main() {
                         }
                         show_graph = prof.show_graph;
                         show_fps = prof.show_fps;
-                        USE_BLOCK1.store(prof.use_b1, Ordering::Relaxed);
+                        USE_BLOCK1.store(prof.use_b1 && has_b1_model, Ordering::Relaxed);
                         eprintln!(
                             "[NPU-FG] Loaded profile [{exe}]: mode={mode_idx} b1={} graph={show_graph} fps={show_fps}",
-                            prof.use_b1
+                            prof.use_b1 && has_b1_model
                         );
                     } else {
                         eprintln!("[NPU-FG] Active game [{exe}] (using global defaults)");
@@ -1587,9 +1592,14 @@ fn main() {
                                     mode_idx = ORDER[if left { (pos + 6) % 7 } else { (pos + 1) % 7 }];
                                 }
                                 1 => {
-                                    let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
-                                    USE_BLOCK1.store(nxt, Ordering::Relaxed);
-                                    eprintln!("[NPU-FG] Flow={}", if nxt { "B0+B1" } else { "B0" });
+                                    if has_b1_model {
+                                        let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
+                                        USE_BLOCK1.store(nxt, Ordering::Relaxed);
+                                        eprintln!("[NPU-FG] Flow={}", if nxt { "B0+B1" } else { "B0" });
+                                    } else {
+                                        USE_BLOCK1.store(false, Ordering::Relaxed);
+                                        eprintln!("[NPU-FG] Flow=B0 (B1 model not present)");
+                                    }
                                 }
                                 2 => { split_mode = !split_mode; }
                                 3 => { show_graph = !show_graph; }
@@ -1932,6 +1942,26 @@ fn main() {
                 std::mem::swap(&mut bgra_pool, &mut res.bgra_recycled);
                 let recycle_flow = res.flow_i16;
                 let recycle_mask = res.mask_u8;
+
+                if let Some(err) = res.error {
+                    npu_err_streak += 1;
+                    eprintln!("[NPU-FG] Inference error ({npu_err_streak}/5): {err}");
+                    if npu_err_streak >= 5 {
+                        active = false;
+                        ramp_dir = 0;
+                        lag_ramp = 1.0;
+                        window_shown = false;
+                        unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                        show_msg_box(
+                            "NPU FrameGen — Inference Error",
+                            &format!("NPU inference failed repeatedly and FrameGen was paused:\n\n{err}\n\nYour game remains running. Check that the ONNX models match this version of NPU FrameGen."),
+                            true,
+                        );
+                        npu_err_streak = 0;
+                    }
+                } else {
+                    npu_err_streak = 0;
+                }
 
                 if res.gen == capture_gen && res.ready {
                     is_idle_static = res.is_static;
@@ -2420,5 +2450,50 @@ fn main() {
         remove_tray_icon(hwnd);
         let _ = DestroyWindow(hwnd);
         timeEndPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_profiles_handles_all_modes_and_ignores_legacy_sharp() {
+        let ini = "
+# comment
+[GameA.exe]
+mode_idx=6
+cas_sharp=1
+show_graph=0
+show_fps=1
+use_b1=1
+
+[GameB.exe]
+mode_idx=99
+show_graph=1
+show_fps=0
+use_b1=0
+";
+        let p = parse_profiles_str(ini);
+        assert_eq!(p.len(), 2);
+        let a = p.get("gamea.exe").unwrap();
+        assert_eq!(a.mode_idx, 6);
+        assert!(!a.show_graph);
+        assert_eq!(a.show_fps, 1);
+        assert!(a.use_b1);
+
+        let b = p.get("gameb.exe").unwrap();
+        assert_eq!(b.mode_idx, 6); // clamped to 0..=6
+        assert!(b.show_graph);
+        assert_eq!(b.show_fps, 0);
+        assert!(!b.use_b1);
+    }
+
+    #[test]
+    fn mode_menu_order_covers_all_seven_modes_uniquely() {
+        const ORDER: [i32; 7] = [0, 1, 5, 6, 2, 3, 4];
+        let mut sorted = ORDER.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5, 6]);
     }
 }

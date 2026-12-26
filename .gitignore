@@ -1,5 +1,6 @@
 /target
 *.cfg
+*.ini
 *.log
 *.vbs
 *.onnx

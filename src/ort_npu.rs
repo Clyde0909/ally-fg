@@ -14,6 +14,7 @@ type OrtSessionOptionsPtr = *mut c_void;
 type OrtSessionPtr = *mut c_void;
 type OrtMemoryInfoPtr = *mut c_void;
 type OrtValuePtr = *mut c_void;
+type OrtTensorTypeAndShapeInfoPtr = *mut c_void;
 type OrtEpDevicePtr = *const c_void;
 
 // Exact 0-based vtable indices verified from official onnxruntime_c_api.h (ORT 1.25)
@@ -23,13 +24,18 @@ const IDX_CREATE_SESSION: usize = 7;
 const IDX_RUN: usize = 9;
 const IDX_CREATE_SESSION_OPTIONS: usize = 10;
 const IDX_CREATE_TENSOR_WITH_DATA: usize = 49;
+const IDX_IS_TENSOR: usize = 50;
 const IDX_GET_TENSOR_MUTABLE_DATA: usize = 51;
+const IDX_GET_TENSOR_ELEMENT_TYPE: usize = 60;
+const IDX_GET_TENSOR_SHAPE_ELEMENT_COUNT: usize = 64;
+const IDX_GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
 const IDX_CREATE_CPU_MEMORY_INFO: usize = 69;
 const IDX_RELEASE_ENV: usize = 92;
 const IDX_RELEASE_STATUS: usize = 93;
 const IDX_RELEASE_MEMORY_INFO: usize = 94;
 const IDX_RELEASE_SESSION: usize = 95;
 const IDX_RELEASE_VALUE: usize = 96;
+const IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const IDX_RELEASE_SESSION_OPTIONS: usize = 100;
 const IDX_REGISTER_EP_LIBRARY: usize = 301;
 const IDX_GET_EP_DEVICES: usize = 303;
@@ -195,17 +201,29 @@ impl NpuFlowEngine {
             let mut num_devs: usize = 0;
             let st = get_devs(engine.env, &mut devs_ptr, &mut num_devs);
             Self::check_api(api, st, "GetEpDevices")?;
+            if num_devs == 0 || devs_ptr.is_null() {
+                return Err(
+                    "No ONNX Runtime EP devices returned by GetEpDevices. Please verify your AMD XDNA 2 NPU driver and Microsoft.WinML.AMD.NPU.EP.Framework installation."
+                        .into(),
+                );
+            }
             let devs_slice = std::slice::from_raw_parts(devs_ptr, num_devs);
             let mut npu_dev: OrtEpDevicePtr = ptr::null();
             for &d in devs_slice {
-                let nm = CStr::from_ptr(dev_name_fn(d)).to_string_lossy();
+                if d.is_null() { continue; }
+                let nm_ptr = dev_name_fn(d);
+                if nm_ptr.is_null() { continue; }
+                let nm = CStr::from_ptr(nm_ptr).to_string_lossy();
                 if nm == "VitisAIExecutionProvider" {
                     npu_dev = d;
                     break;
                 }
             }
             if npu_dev.is_null() {
-                return Err("VitisAIExecutionProvider device not found in GetEpDevices".into());
+                return Err(
+                    "VitisAIExecutionProvider device not found. Please verify AMD XDNA 2 NPU hardware, NPU driver, and Windows ML AMD NPU EP."
+                        .into(),
+                );
             }
             eprintln!("[NPU] Found AMD XDNA 2 NPU (VitisAIExecutionProvider)!");
 
@@ -300,6 +318,33 @@ impl NpuFlowEngine {
         }
     }
 
+    fn validate_tensor_meta(
+        is_tensor: i32,
+        elem_type: i32,
+        elem_count: usize,
+        expected_len: usize,
+        ptr_non_null: bool,
+        out_name: &str,
+    ) -> Result<(), String> {
+        if is_tensor == 0 {
+            return Err(format!("Model output '{out_name}' is not a tensor"));
+        }
+        if elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+            return Err(format!(
+                "Model output '{out_name}' has incompatible element type {elem_type} (expected float32={ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT})"
+            ));
+        }
+        if elem_count != expected_len {
+            return Err(format!(
+                "Model output '{out_name}' element count mismatch: got {elem_count}, expected {expected_len}"
+            ));
+        }
+        if !ptr_non_null {
+            return Err(format!("Model output '{out_name}' returned null data pointer"));
+        }
+        Ok(())
+    }
+
     unsafe fn run_single_raw(api: *const *const c_void, mem_info: OrtMemoryInfoPtr, sess: OrtSessionPtr, in_name: &CStr, out_name: &CStr, data: &mut [f32], shape: &[i64], out_dst: &mut [f32]) -> Result<(), String> {
         let create_tensor: unsafe extern "system" fn(
             OrtMemoryInfoPtr, *mut c_void, usize, *const i64, usize, i32, *mut OrtValuePtr
@@ -308,6 +353,16 @@ impl NpuFlowEngine {
             OrtSessionPtr, *const c_void, *const *const c_char, *const OrtValuePtr, usize,
             *const *const c_char, usize, *mut OrtValuePtr
         ) -> OrtStatusPtr = std::mem::transmute(*api.add(IDX_RUN));
+        let is_tensor_fn: unsafe extern "system" fn(OrtValuePtr, *mut i32) -> OrtStatusPtr =
+            std::mem::transmute(*api.add(IDX_IS_TENSOR));
+        let get_type_shape: unsafe extern "system" fn(OrtValuePtr, *mut OrtTensorTypeAndShapeInfoPtr) -> OrtStatusPtr =
+            std::mem::transmute(*api.add(IDX_GET_TENSOR_TYPE_AND_SHAPE));
+        let get_elem_type: unsafe extern "system" fn(OrtTensorTypeAndShapeInfoPtr, *mut i32) -> OrtStatusPtr =
+            std::mem::transmute(*api.add(IDX_GET_TENSOR_ELEMENT_TYPE));
+        let get_elem_count: unsafe extern "system" fn(OrtTensorTypeAndShapeInfoPtr, *mut usize) -> OrtStatusPtr =
+            std::mem::transmute(*api.add(IDX_GET_TENSOR_SHAPE_ELEMENT_COUNT));
+        let rel_info: unsafe extern "system" fn(OrtTensorTypeAndShapeInfoPtr) =
+            std::mem::transmute(*api.add(IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO));
         let get_data: unsafe extern "system" fn(OrtValuePtr, *mut *mut c_void) -> OrtStatusPtr =
             std::mem::transmute(*api.add(IDX_GET_TENSOR_MUTABLE_DATA));
         let rel_val: unsafe extern "system" fn(OrtValuePtr) =
@@ -335,13 +390,39 @@ impl NpuFlowEngine {
         let st = run_fn(sess, ptr::null(), in_names.as_ptr(), in_vals.as_ptr(), 1, out_names.as_ptr(), 1, &mut out_val);
         rel_val(in_val);
         Self::check_api(api, st, "Session::Run")?;
+        if out_val.is_null() {
+            return Err("Session::Run returned null output OrtValue".into());
+        }
 
-        let mut raw_ptr: *mut c_void = ptr::null_mut();
-        Self::check_api(api, get_data(out_val, &mut raw_ptr), "GetTensorMutableData")?;
-        let slice = std::slice::from_raw_parts(raw_ptr as *const f32, out_dst.len());
-        out_dst.copy_from_slice(slice);
+        // Validate output tensor type, element count, and pointer BEFORE reading (prevents UB on incompatible models!)
+        let out_label = out_name.to_string_lossy();
+        let res = (|| -> Result<(), String> {
+            let mut is_t: i32 = 0;
+            Self::check_api(api, is_tensor_fn(out_val, &mut is_t), "IsTensor")?;
+            let mut info: OrtTensorTypeAndShapeInfoPtr = ptr::null_mut();
+            Self::check_api(api, get_type_shape(out_val, &mut info), "GetTensorTypeAndShape")?;
+            let mut elem_type: i32 = 0;
+            let mut elem_count: usize = 0;
+            let meta_res = (|| -> Result<(), String> {
+                Self::check_api(api, get_elem_type(info, &mut elem_type), "GetTensorElementType")?;
+                Self::check_api(api, get_elem_count(info, &mut elem_count), "GetTensorShapeElementCount")?;
+                Ok(())
+            })();
+            if !info.is_null() {
+                rel_info(info);
+            }
+            meta_res?;
+
+            let mut raw_ptr: *mut c_void = ptr::null_mut();
+            Self::check_api(api, get_data(out_val, &mut raw_ptr), "GetTensorMutableData")?;
+            Self::validate_tensor_meta(is_t, elem_type, elem_count, out_dst.len(), !raw_ptr.is_null(), &out_label)?;
+            let slice = std::slice::from_raw_parts(raw_ptr as *const f32, out_dst.len());
+            out_dst.copy_from_slice(slice);
+            Ok(())
+        })();
+
         rel_val(out_val);
-        Ok(())
+        res
     }
 
     pub fn process_frame(&mut self, gen: u64, frame_id: u64, bgra: &[u8], row_pitch: usize, use_b1: bool) -> Result<bool, String> {
@@ -624,5 +705,23 @@ impl Drop for NpuFlowEngine {
             if !self.mem_info.is_null() { rel_mem(self.mem_info); }
             if !self.env.is_null() { rel_env(self.env); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_meta_accepts_valid_float32_buffer() {
+        assert!(NpuFlowEngine::validate_tensor_meta(1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 1024, 1024, true, "out").is_ok());
+    }
+
+    #[test]
+    fn tensor_meta_rejects_short_or_wrong_type_or_null() {
+        assert!(NpuFlowEngine::validate_tensor_meta(0, 1, 1024, 1024, true, "out").is_err());
+        assert!(NpuFlowEngine::validate_tensor_meta(1, 16, 1024, 1024, true, "out").is_err()); // bfloat16/int
+        assert!(NpuFlowEngine::validate_tensor_meta(1, 1, 512, 1024, true, "out").is_err());
+        assert!(NpuFlowEngine::validate_tensor_meta(1, 1, 1024, 1024, false, "out").is_err());
     }
 }

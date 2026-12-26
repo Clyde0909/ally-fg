@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "npu_fg"
-version = "0.4.2"
+version = "0.4.3-rc.1"
 dependencies = [
  "libloading",
  "windows",
