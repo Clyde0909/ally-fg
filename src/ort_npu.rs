@@ -345,6 +345,9 @@ impl NpuFlowEngine {
             self.primed = false;
             self.prev_gen = gen;
             self.prev_frame_id = 0;
+        } else if self.primed && frame_id <= self.prev_frame_id {
+            // Reject non-monotonic input within same generation without touching history!
+            return Ok(false);
         }
         Self::bgra_to_planar_rgb(bgra, row_pitch, &mut self.x_curr);
 

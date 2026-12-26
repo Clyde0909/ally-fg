@@ -907,6 +907,7 @@ fn main() {
     let mut stats_out = String::new();
     let mut ready_file = String::new();
     let mut pipeline_mode: u8 = 2; // 0=baseline, 1=exp_a (async NPU recv), 2=exp_ab (early staging + async NPU recv)
+    let mut use_two_slots: bool = true;
 
     let mut use_b1_init: bool = false;
     load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
@@ -927,6 +928,10 @@ fn main() {
                     "a" | "1" => 1,
                     _ => 2,
                 };
+                i += 1;
+            }
+            "--slots" if i + 1 < args.len() => {
+                use_two_slots = args[i + 1].as_str() != "1";
                 i += 1;
             }
             "--start-hidden" => { start_hidden = true; }
@@ -1193,17 +1198,28 @@ fn main() {
     let mut stage_pending: [bool; 2] = [false; 2];
     let mut stage_wr: usize = 0;
 
+    #[derive(Clone, Copy, Default)]
+    struct FlowSlot {
+        valid: bool,
+        gen: u64,
+        id_a: u64,
+        id_b: u64,
+        slot_a: usize,
+        slot_b: usize,
+        qpc_a: f64,
+        qpc_b: f64,
+        scene_cut: bool,
+    }
+
     let mut capture_gen: u64 = 1;
-    let mut active_slot_a: usize = 0;
-    let mut active_slot_b: usize = 0;
+    let mut flow_slots: [FlowSlot; 2] = [FlowSlot::default(); 2];
+    let mut last_disp_flow_slot: usize = 0;
+    let mut fallback_slot: usize = 0;
+    let mut fallback_qpc: f64 = 0.0;
     let mut active_id_b: u64 = 0;
-    let mut active_qpc_a: f64 = 0.0;
-    let mut active_qpc_b: f64 = 0.0;
     let mut ema_pipe_s: f64 = 0.016;
     let mut lag_d_s: f64 = 0.040;
-    let mut last_scene_s: f64 = 0.0;
     let mut has_uploaded_flow: bool = false;
-    let mut flow_fresh: bool = false;
     let mut is_idle_static: bool = false;
 
     let mut lat_log_t = Instant::now();
@@ -1214,21 +1230,41 @@ fn main() {
     let mut stage_wait_cnt: u64 = 0;
     let mut npu_win_sum: f64 = 0.0;
     let mut npu_win_cnt: u64 = 0;
+    let mut prev_p_s: f64 = 0.0;
+    let mut prev_s_s: f64 = 0.0;
+    let mut has_prev_p: bool = false;
+    let mut mot_errs: Vec<f64> = Vec::with_capacity(256);
+    let mut mot_repeats: u64 = 0;
+    let mut mot_early_clamps: u64 = 0;
+    let mut mot_evictions: u64 = 0;
 
     let tex_flow = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R16G16B16A16_SNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
     let srv_flow = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow, None, Some(&mut s)).unwrap(); s.unwrap() };
     let tex_mask = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
     let srv_mask = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask, None, Some(&mut s)).unwrap(); s.unwrap() };
 
-    // Pre-refined 480x270 flow & mask MRT targets (computed ONCE per real game frame -> ~0.3ms GPU!)
+    // 2-slot pre-refined 480x270 flow & mask MRT targets (1.11 MiB per slot -> switch strictly when S >= t(F1)!)
     const REF_W: u32 = 480;
     const REF_H: u32 = 270;
-    let tex_flow_ref = make_tex(REF_W, REF_H, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let rtv_flow_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let srv_flow_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let tex_mask_ref = make_tex(REF_W, REF_H, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let rtv_mask_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let srv_mask_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let ref_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+    let tex_flow_ref: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+        make_tex(REF_W, REF_H, DXGI_FORMAT_R16G16B16A16_SNORM, ref_bind, D3D11_USAGE_DEFAULT, 0)
+    });
+    let rtv_flow_ref: [ID3D11RenderTargetView; 2] = std::array::from_fn(|idx| unsafe {
+        let mut r = None; device.CreateRenderTargetView(&tex_flow_ref[idx], None, Some(&mut r)).unwrap(); r.unwrap()
+    });
+    let srv_flow_ref: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
+        let mut s = None; device.CreateShaderResourceView(&tex_flow_ref[idx], None, Some(&mut s)).unwrap(); s.unwrap()
+    });
+    let tex_mask_ref: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+        make_tex(REF_W, REF_H, DXGI_FORMAT_R8_UNORM, ref_bind, D3D11_USAGE_DEFAULT, 0)
+    });
+    let rtv_mask_ref: [ID3D11RenderTargetView; 2] = std::array::from_fn(|idx| unsafe {
+        let mut r = None; device.CreateRenderTargetView(&tex_mask_ref[idx], None, Some(&mut r)).unwrap(); r.unwrap()
+    });
+    let srv_mask_ref: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
+        let mut s = None; device.CreateShaderResourceView(&tex_mask_ref[idx], None, Some(&mut s)).unwrap(); s.unwrap()
+    });
 
     if !ready_file.is_empty() {
         let _ = std::fs::write(&ready_file, "READY\n");
@@ -1241,9 +1277,7 @@ fn main() {
     let t_start = Instant::now();
     let mut last_cap = t_start;
     let mut last_present = t_start;
-    let mut pair_start = t_start;
     let mut next_adaptive_tick = t_start;
-    let mut last_scene_cut: bool = false;
     let mut ema_dt_s: f64 = 1.0 / 45.0;
     let mut real_frames: u64 = 0;
     let mut out_frames: u64 = 0;
@@ -1507,9 +1541,10 @@ fn main() {
                         warmup_frames = 3;
                         capture_gen = capture_gen.wrapping_add(1);
                         stage_pending = [false; 2];
+                        flow_slots = [FlowSlot::default(); 2];
                         has_uploaded_flow = false;
-                        flow_fresh = false;
                         active_id_b = 0;
+                        has_prev_p = false;
                         unsafe {
                             if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
                             dup = None;
@@ -1634,9 +1669,10 @@ fn main() {
                             warmup_frames = 3;
                             capture_gen = capture_gen.wrapping_add(1);
                             stage_pending = [false; 2];
+                            flow_slots = [FlowSlot::default(); 2];
                             has_uploaded_flow = false;
-                            flow_fresh = false;
                             active_id_b = 0;
+                            has_prev_p = false;
                         }
                         let slot = ring_wr;
                         ring_wr = (ring_wr + 1) & 3;
@@ -1654,9 +1690,10 @@ fn main() {
                     dup = None;
                     capture_gen = capture_gen.wrapping_add(1);
                     stage_pending = [false; 2];
+                    flow_slots = [FlowSlot::default(); 2];
                     has_uploaded_flow = false;
-                    flow_fresh = false;
                     active_id_b = 0;
+                    has_prev_p = false;
                     std::thread::sleep(Duration::from_millis(250));
                     if let Ok(out) = adapter.EnumOutputs(0) {
                         if let Ok(desc) = out.GetDesc() {
@@ -1717,12 +1754,8 @@ fn main() {
             ring_gen[acquired_slot] = capture_gen;
             ring_t[acquired_slot] = now;
             ring_qpc_s[acquired_slot] = src_qpc;
-            if !active {
-                active_slot_a = acquired_slot;
-                active_slot_b = acquired_slot;
-                active_qpc_a = src_qpc;
-                active_qpc_b = src_qpc;
-            }
+            fallback_slot = acquired_slot;
+            fallback_qpc = src_qpc;
 
             if active {
                 // Enqueue async GPU Downscale F_k -> d_ring[acquired_slot] -> stage_tex[stage_wr]
@@ -1774,12 +1807,9 @@ fn main() {
                     };
                     if res.is_static {
                         if let Some(sb) = find_slot(res.gen, res.pair_b) {
-                            active_slot_a = sb;
-                            active_slot_b = sb;
+                            fallback_slot = sb;
+                            fallback_qpc = ring_qpc_s[sb];
                             active_id_b = res.pair_b;
-                            active_qpc_a = ring_qpc_s[sb];
-                            active_qpc_b = ring_qpc_s[sb];
-                            pair_start = Instant::now();
                         }
                     } else if let (Some(sa), Some(sb)) = (find_slot(res.gen, res.pair_a), find_slot(res.gen, res.pair_b)) {
                         if res.pair_b >= active_id_b {
@@ -1788,7 +1818,18 @@ fn main() {
                             npu_win_sum += res.npu_ms;
                             npu_win_cnt += 1;
                             recv_wait_sum += recv_wait_ms;
-                            last_scene_cut = res.scene_cut;
+
+                            // Pick free flow_ref slot (never overwrite currently displaying slot in 2-slot mode!)
+                            let wr_f = if !use_two_slots {
+                                0
+                            } else if !flow_slots[0].valid {
+                                0
+                            } else if !flow_slots[1].valid {
+                                1
+                            } else {
+                                last_disp_flow_slot ^ 1
+                            };
+
                             unsafe {
                                 let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
                                 ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
@@ -1814,7 +1855,8 @@ fn main() {
                                 }
                                 ctx.Unmap(&tex_mask, 0);
 
-                                // Pre-refine flow ONCE per pair using L2-cached 384x224 d_ring[sa]/d_ring[sb] (<0.1ms GPU!)
+                                // Unbind SRVs before binding flow_ref[wr_f] as RTV (avoids D3D11 SRV/RTV hazard!)
+                                ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
                                 ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                                 ctx.VSSetShader(&vs, None);
                                 ctx.PSSetShader(&ps_refine, None);
@@ -1824,22 +1866,27 @@ fn main() {
                                     Some(srv_flow.clone()), Some(srv_mask.clone()),
                                 ]));
                                 ctx.RSSetViewports(Some(&[vp_ref]));
-                                ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
+                                ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref[wr_f].clone()), Some(rtv_mask_ref[wr_f].clone())]), None);
                                 ctx.Draw(3, 0);
                                 ctx.OMSetRenderTargets(None, None);
                             }
-                            active_slot_a = sa;
-                            active_slot_b = sb;
+                            flow_slots[wr_f] = FlowSlot {
+                                valid: true,
+                                gen: res.gen,
+                                id_a: res.pair_a,
+                                id_b: res.pair_b,
+                                slot_a: sa,
+                                slot_b: sb,
+                                qpc_a: ring_qpc_s[sa],
+                                qpc_b: ring_qpc_s[sb],
+                                scene_cut: res.scene_cut,
+                            };
                             active_id_b = res.pair_b;
-                            active_qpc_a = ring_qpc_s[sa];
-                            active_qpc_b = ring_qpc_s[sb];
-                            let pipe_s = (qpc_now_s() - active_qpc_b).clamp(0.005, 0.100);
+                            let pipe_s = (qpc_now_s() - ring_qpc_s[sb]).clamp(0.005, 0.100);
                             ema_pipe_s = ema_pipe_s * 0.85 + pipe_s * 0.15;
                             let target_d = (ema_dt_s + ema_pipe_s + 0.002).clamp(0.015, 0.160);
                             lag_d_s = if has_uploaded_flow { lag_d_s * 0.95 + target_d * 0.05 } else { target_d };
-                            pair_start = Instant::now();
                             has_uploaded_flow = true;
-                            flow_fresh = true;
                         }
                     }
                 }
@@ -1885,7 +1932,14 @@ fn main() {
                     }
                 };
                 if mapped_ok {
-                    stage_pending[sr] = false;
+                    let sent_id = stage_id[sr];
+                    let sent_gen = stage_gen[sr];
+                    // Clear all pending staging slots <= sent_id in same generation (strict monotonic NPU input!)
+                    for k in 0..2 {
+                        if stage_pending[k] && stage_gen[k] == sent_gen && stage_id[k] <= sent_id {
+                            stage_pending[k] = false;
+                        }
+                    }
                     stage_wait_sum += stage_t[sr].elapsed().as_secs_f64() * 1000.0;
                     stage_wait_cnt += 1;
                     if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
@@ -1894,7 +1948,7 @@ fn main() {
                     let send_bgra = std::mem::take(&mut bgra_pool);
                     let send_flow = std::mem::take(&mut flow_pool);
                     let send_mask = std::mem::take(&mut mask_pool);
-                    if tx_in.send((stage_gen[sr], stage_id[sr], send_bgra, send_flow, send_mask)).is_ok() {
+                    if tx_in.send((sent_gen, sent_id, send_bgra, send_flow, send_mask)).is_ok() {
                         in_flight = true;
                     }
                 }
@@ -1923,25 +1977,84 @@ fn main() {
                 graph_ring.copy_within(1..64, 0);
                 graph_ring[63] = ft_ms;
 
-                // Unified QPC Scene Timeline (S = t_now - D): continuous angular motion across uneven UE5 frames!
+                // Unified QPC Scene Timeline (S = now_s - D) + 2-slot pair selection with ring-eviction check!
                 let now_s = qpc_now_s();
-                let real_pair_dt = (active_qpc_b - active_qpc_a).max(0.0);
-                let alpha = if real_pair_dt > 0.004 && real_pair_dt < 0.120 {
-                    let s_raw = now_s - lag_d_s;
-                    let s_mono = if s_raw < last_scene_s && (last_scene_s - s_raw) < 0.012 { last_scene_s } else { s_raw };
-                    last_scene_s = s_mono;
-                    ((s_mono - active_qpc_a) / real_pair_dt).clamp(0.0, 1.0) as f32
+                let s_now = now_s - lag_d_s;
+                let n_slots = if use_two_slots { 2 } else { 1 };
+                let mut alive: [bool; 2] = [false; 2];
+                for idx in 0..n_slots {
+                    let fs = flow_slots[idx];
+                    if fs.valid && fs.gen == capture_gen {
+                        let ok_a = ring_gen[fs.slot_a] == fs.gen && ring_id[fs.slot_a] == fs.id_a;
+                        let ok_b = ring_gen[fs.slot_b] == fs.gen && ring_id[fs.slot_b] == fs.id_b;
+                        if ok_a && ok_b {
+                            alive[idx] = true;
+                        } else {
+                            flow_slots[idx].valid = false;
+                            mot_evictions += 1;
+                        }
+                    }
+                }
+
+                // Select pair by S: prefer [qpc_a, qpc_b) containing S (latest qpc_a on overlap)
+                let mut chosen: Option<usize> = None;
+                for idx in 0..n_slots {
+                    if alive[idx] && flow_slots[idx].qpc_a <= s_now && s_now < flow_slots[idx].qpc_b {
+                        chosen = match chosen {
+                            Some(prev) if flow_slots[prev].qpc_a > flow_slots[idx].qpc_a => Some(prev),
+                            _ => Some(idx),
+                        };
+                    }
+                }
+                if chosen.is_none() {
+                    // S outside active intervals: if past latest qpc_b pick latest; else pick earliest
+                    let mut best_latest: Option<usize> = None;
+                    let mut best_earliest: Option<usize> = None;
+                    for idx in 0..n_slots {
+                        if !alive[idx] { continue; }
+                        best_latest = match best_latest {
+                            Some(p) if flow_slots[p].id_b >= flow_slots[idx].id_b => Some(p),
+                            _ => Some(idx),
+                        };
+                        best_earliest = match best_earliest {
+                            Some(p) if flow_slots[p].qpc_a <= flow_slots[idx].qpc_a => Some(p),
+                            _ => Some(idx),
+                        };
+                    }
+                    if let (Some(el), Some(la)) = (best_earliest, best_latest) {
+                        chosen = if s_now < flow_slots[el].qpc_a { Some(el) } else { Some(la) };
+                    }
+                }
+
+                let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if let Some(fi) = chosen {
+                    last_disp_flow_slot = fi;
+                    let fs = flow_slots[fi];
+                    let span = (fs.qpc_b - fs.qpc_a).max(0.0);
+                    let a = if span > 0.004 && span < 0.120 {
+                        if s_now < fs.qpc_a {
+                            mot_early_clamps += 1;
+                        }
+                        ((s_now - fs.qpc_a) / span).clamp(0.0, 1.0) as f32
+                    } else {
+                        1.0
+                    };
+                    let m = if !active || is_idle_static || fs.scene_cut || a >= 0.96 {
+                        1
+                    } else if a <= 0.04 {
+                        2
+                    } else {
+                        0
+                    };
+                    let p = match m {
+                        2 => fs.qpc_a,
+                        1 => fs.qpc_b,
+                        _ => fs.qpc_a + (a as f64) * span,
+                    };
+                    (fs.slot_a, fs.slot_b, fi, a, m, p)
                 } else {
-                    (now.duration_since(pair_start).as_secs_f64() / ema_dt_s).clamp(0.0, 1.0) as f32
+                    (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
                 };
-                // Exact boundary handling: alpha<=0.04 -> crisp t0 (mode=2), alpha>=0.96 -> crisp t1 (mode=1), both with CAS parity!
-                let mode = if !active || is_idle_static || last_scene_cut || !flow_fresh || alpha >= 0.96 {
-                    1
-                } else if alpha <= 0.04 {
-                    2
-                } else {
-                    0
-                };
+
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
@@ -1949,11 +2062,23 @@ fn main() {
                     | (if autostart_on { 16 } else { 0 });
 
                 if active {
-                    let age_a = (now_s - active_qpc_a) * 1000.0;
-                    let span = real_pair_dt * 1000.0;
-                    let scene_age = (age_a - (alpha as f64) * span).max(0.0);
-                    scene_age_sum += scene_age;
+                    let true_age_ms = ((now_s - p_now) * 1000.0).max(0.0);
+                    scene_age_sum += true_age_ms;
                     scene_age_cnt += 1;
+                    if has_prev_p {
+                        let dp = p_now - prev_p_s;
+                        let ds = s_now - prev_s_s;
+                        let err_ms = (dp - ds).abs() * 1000.0;
+                        if mot_errs.len() < 512 {
+                            mot_errs.push(err_ms);
+                        }
+                        if !is_idle_static && dp.abs() < 0.0005 {
+                            mot_repeats += 1;
+                        }
+                    }
+                    prev_p_s = p_now;
+                    prev_s_s = s_now;
+                    has_prev_p = true;
                 }
 
                 unsafe {
@@ -1965,8 +2090,8 @@ fn main() {
                     ctx.PSSetShader(if mode != 0 { &ps_copy } else { &ps_warp }, None);
                     ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[
-                        Some(srv_ring[active_slot_a].clone()), Some(srv_ring[active_slot_b].clone()),
-                        Some(srv_flow_ref.clone()), Some(srv_mask_ref.clone()),
+                        Some(srv_ring[disp_sa].clone()), Some(srv_ring[disp_sb].clone()),
+                        Some(srv_flow_ref[disp_fslot].clone()), Some(srv_mask_ref[disp_fslot].clone()),
                     ]));
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
                     ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
@@ -2008,14 +2133,21 @@ fn main() {
                     let avg_npu_w = if npu_win_cnt > 0 { npu_win_sum / npu_win_cnt as f64 } else { 0.0 };
                     let avg_recv_w = if npu_win_cnt > 0 { recv_wait_sum / npu_win_cnt as f64 } else { 0.0 };
                     let avg_stage_w = if stage_wait_cnt > 0 { stage_wait_sum / stage_wait_cnt as f64 } else { 0.0 };
+                    mot_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let p95_err = if !mot_errs.is_empty() { mot_errs[(mot_errs.len() * 95 / 100).min(mot_errs.len() - 1)] } else { 0.0 };
+                    let max_err = mot_errs.last().copied().unwrap_or(0.0);
                     eprintln!(
-                        "[LAT] pipe={pname} real={disp_real_fps} out={disp_out_fps} scene_age={avg_age:.1}ms npu={avg_npu_w:.2}ms recv_wait={avg_recv_w:.2}ms stage_wait={avg_stage_w:.2}ms"
+                        "[LAT] pipe={pname} slots={n_slots} real={disp_real_fps} out={disp_out_fps} age={avg_age:.1}ms npu={avg_npu_w:.2}ms recv={avg_recv_w:.2}ms stage={avg_stage_w:.2}ms | mot_p95={p95_err:.2}ms mot_max={max_err:.2}ms rep={mot_repeats}/{scene_age_cnt} early={mot_early_clamps} evict={mot_evictions}"
                     );
                     lat_log_t = Instant::now();
                     scene_age_sum = 0.0; scene_age_cnt = 0;
                     npu_win_sum = 0.0; npu_win_cnt = 0;
                     recv_wait_sum = 0.0;
                     stage_wait_sum = 0.0; stage_wait_cnt = 0;
+                    mot_errs.clear();
+                    mot_repeats = 0;
+                    mot_early_clamps = 0;
+                    mot_evictions = 0;
                 }
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
