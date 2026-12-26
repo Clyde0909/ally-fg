@@ -73,18 +73,17 @@ jobs:
 
       - name: Download & verify pinned runtime pack (${{ env.RUNTIME_TAG }})
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           New-Item -ItemType Directory -Path pkg, dist -Force | Out-Null
-          gh release download "${{ env.RUNTIME_TAG }}" --pattern "${{ env.RUNTIME_ASSET }}" --dir .
+          $url = "https://github.com/${{ github.repository }}/releases/download/${{ env.RUNTIME_TAG }}/${{ env.RUNTIME_ASSET }}"
+          Invoke-WebRequest -Uri $url -OutFile "${{ env.RUNTIME_ASSET }}"
           $actual = (Get-FileHash "${{ env.RUNTIME_ASSET }}" -Algorithm SHA256).Hash
           if ($actual -ne "${{ env.RUNTIME_SHA256 }}") {
             Write-Error "Runtime SHA-256 mismatch! Expected ${{ env.RUNTIME_SHA256 }}, got $actual"
             exit 1
           }
           Expand-Archive -Path "${{ env.RUNTIME_ASSET }}" -DestinationPath pkg -Force
-          Copy-Item ci_bin\ally_fg.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md pkg\ -Force
+          Copy-Item -Path ci_bin\ally_fg.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination pkg\ -Force
 
           $tag = "${{ github.ref_name }}"
           $zipName = "Ally-FrameGen-$tag-win-x64.zip"
