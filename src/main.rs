@@ -736,16 +736,17 @@ fn set_autostart(enable: bool) -> bool {
     is_autostart_enabled()
 }
 
-fn save_cfg(mode_idx: i32, cas_sharp: bool, show_graph: bool, show_fps: i32) {
+fn save_cfg(mode_idx: i32, cas_sharp: bool, show_graph: bool, show_fps: i32, use_b1: bool) {
     let txt = format!(
-        "mode_idx={mode_idx}\ncas_sharp={}\nshow_graph={}\nshow_fps={show_fps}\n",
+        "mode_idx={mode_idx}\ncas_sharp={}\nshow_graph={}\nshow_fps={show_fps}\nuse_b1={}\n",
         if cas_sharp { 1 } else { 0 },
         if show_graph { 1 } else { 0 },
+        if use_b1 { 1 } else { 0 },
     );
     let _ = std::fs::write(cfg_path(), txt);
 }
 
-fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, show_fps: &mut i32) {
+fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, show_fps: &mut i32, use_b1: &mut bool) {
     if let Ok(txt) = std::fs::read_to_string(cfg_path()) {
         for line in txt.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -755,6 +756,7 @@ fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, sho
                     "cas_sharp" => *cas_sharp = n != 0,
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
+                    "use_b1" => *use_b1 = n != 0,
                     _ => {}
                 }
             }
@@ -775,7 +777,9 @@ fn main() {
     let mut stats_out = String::new();
     let mut ready_file = String::new();
 
-    load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps);
+    let mut use_b1_init: bool = true;
+    load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
+    USE_BLOCK1.store(use_b1_init, Ordering::Relaxed);
 
     let mut i = 1;
     while i < args.len() {
@@ -981,24 +985,21 @@ fn main() {
         }
     };
 
-    // 5-texture GPU ring + triple-buffered staging for ZERO-STALL exact temporal alignment:
-    // t0 = F_{k-4}, t1 = F_{k-3} (matches NPU flow(F_{k-4}->F_{k-3})!), t2 = F_{k-2}, t3 = F_{k-1}, t4 = F_k
+    // 4-texture GPU ring + double-buffered staging (exact temporal alignment, 1 full frame less latency!):
+    // t0 = F_{k-3}, t1 = F_{k-2} (matches NPU flow(F_{k-3}->F_{k-2})!), t2 = F_{k-1}, t3 = F_k
     let mut t0 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let mut srv0 = unsafe { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv1 = unsafe { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv2 = unsafe { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv3 = unsafe { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv4 = unsafe { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
 
     let tex_down = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32, D3D11_USAGE_DEFAULT, 0);
     let rtv_down = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_down, None, Some(&mut r)).unwrap(); r.unwrap() };
-    // Triple-buffered staging ring (reads copy submitted 2 full frames ago -> 99.9% DO_NOT_WAIT hit rate!)
+    // Double-buffered staging ring (reads copy submitted 1 frame ago -> zero-stall + 1 frame lower latency!)
     let mut stage_read = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
-    let mut stage_mid  = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
     let mut stage_curr = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
     let mut stage_count: u32 = 0;
     let mut has_uploaded_flow: bool = false;
@@ -1174,7 +1175,7 @@ fn main() {
                                 7 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
-                            save_cfg(mode_idx, cas_sharp, show_graph, show_fps);
+                            save_cfg(mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
                         } else if btn_b {
                             menu_open = false;
                             last_nav_t = Instant::now();
@@ -1296,12 +1297,10 @@ fn main() {
                             t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                             srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
                             srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            srv4 = { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
                             ctx.OMSetRenderTargets(None, None);
                             drop(rtv_back);
                             let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1314,7 +1313,7 @@ fn main() {
                             window_shown = false;
                             warmup_frames = 3;
                         }
-                        ctx.CopyResource(&t4, &src_tex);
+                        ctx.CopyResource(&t3, &src_tex);
                     }
                 }
                 if let Some(ref d) = dup { let _ = d.ReleaseFrame(); }
@@ -1337,12 +1336,10 @@ fn main() {
                                 t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                t4 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
                                 srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                srv4 = { let mut s = None; device.CreateShaderResourceView(&t4, None, Some(&mut s)).unwrap(); s.unwrap() };
                                 ctx.OMSetRenderTargets(None, None);
                                 drop(rtv_back);
                                 let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1381,7 +1378,7 @@ fn main() {
                 ctx.VSSetShader(&vs, None);
                 ctx.PSSetShader(&ps_down, None);
                 ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                ctx.PSSetShaderResources(0, Some(&[Some(srv4.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
                 ctx.RSSetViewports(Some(&[vp_down]));
                 ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
                 ctx.Draw(4, 0);
@@ -1403,7 +1400,7 @@ fn main() {
             }
 
             // 3. NON-BLOCKING readback of stage_read (only dispatch when NPU worker is idle!)
-            if stage_count >= 2 && !in_flight {
+            if stage_count >= 1 && !in_flight {
                 let mapped_ok = unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     let hr = ctx.Map(&stage_read, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
@@ -1561,17 +1558,14 @@ fn main() {
                 }
             }
 
-            // Rotate 5-texture ring (t0 <- t1 <- t2 <- t3 <- t4) & 3-slot staging ring (read <- mid <- curr)
+            // Rotate 4-texture ring (t0 <- t1 <- t2 <- t3) & 2-slot staging ring (read <-> curr)
             std::mem::swap(&mut t0, &mut t1);
             std::mem::swap(&mut srv0, &mut srv1);
             std::mem::swap(&mut t1, &mut t2);
             std::mem::swap(&mut srv1, &mut srv2);
             std::mem::swap(&mut t2, &mut t3);
             std::mem::swap(&mut srv2, &mut srv3);
-            std::mem::swap(&mut t3, &mut t4);
-            std::mem::swap(&mut srv3, &mut srv4);
-            std::mem::swap(&mut stage_read, &mut stage_mid);
-            std::mem::swap(&mut stage_mid, &mut stage_curr);
+            std::mem::swap(&mut stage_read, &mut stage_curr);
             stage_count = stage_count.saturating_add(1);
             pair_start = Instant::now();
         }
