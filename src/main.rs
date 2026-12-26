@@ -65,7 +65,7 @@ cbuffer Params : register(b0) {
     int uRealFps;
     int uOutFps;
     float uAlpha;
-    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120
+    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=EX120
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
@@ -122,14 +122,15 @@ int menu_char(int row, int col) {
     int sh = (uFlags & 4);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
-    if (row == 0) { // MODE : 2X / 3X / A72 / A90 / A120
+    if (row == 0) { // MODE : 2X / 3X / A72 / A90 / A120 / EX120
         static const int L[7] = {20, 22, 14, 15, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (uModeIdx == 0) { if (col == 9) return 2; if (col == 10) return 27; return 11; }
         if (uModeIdx == 1) { if (col == 9) return 3; if (col == 10) return 27; return 11; }
         if (uModeIdx == 2) { if (col == 9) return 12; if (col == 10) return 7; if (col == 11) return 2; return 11; }
         if (uModeIdx == 3) { if (col == 9) return 12; if (col == 10) return 9; if (col == 11) return 0; return 11; }
-        if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
+        if (uModeIdx == 4) { if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0; return 11; }
+        if (col == 9) return 15; if (col == 10) return 27; if (col == 11) return 1; if (col == 12) return 2; if (col == 13) return 0;
         return 11;
     }
     if (row == 1) { // FLOW : B0 / B1
@@ -392,6 +393,36 @@ float4 ps_warp(VSOut i) : SV_TARGET {
 
     if (raw_side) {
         out_col = t1.Sample(samp, i.uv).rgb;
+    } else if (uMode == 3) {
+        // Low-latency forward extrapolation from latest real frame t1 (zero 1-frame interpolation buffer!)
+        min16float4 fl0 = (min16float4)tFlow.Sample(samp, i.uv);
+        float2 uv_mid = saturate(i.uv + float2(fl0.xy) * uAlpha);
+        float2 fl_b = tFlow.Sample(samp, uv_mid).xy;
+        float2 uv_ext = i.uv + fl_b * (uAlpha * 2.0);
+        float2 oob = max(max(-uv_ext, uv_ext - 1.0), 0.0) * uRes;
+        float v_ext = 1.0 - smoothstep(0.0, 4.0, max(oob.x, oob.y));
+        float3 c_ext = t1.Sample(samp, saturate(uv_ext)).rgb;
+        float3 raw1_f = t1.Sample(samp, i.uv).rgb;
+        float fb_err = length((float2(fl0.xy) + float2(fl0.zw)) * uRes);
+        float disocc = smoothstep(8.0, 24.0, fb_err);
+        out_col = lerp(raw1_f, c_ext, v_ext * (1.0 - disocc * 0.65));
+
+        // 1:1 thin static HUD / crosshair lock (same universal high-freq check)
+        min16float3 raw1 = (min16float3)raw1_f;
+        min16float3 d1_c = (min16float3)td1.SampleLevel(samp, i.uv, 0).rgb;
+        min16float3 rhf_v = abs(raw1 - d1_c);
+        min16float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * min16float(0.3333333);
+        if (raw_hf > min16float(0.06)) {
+            min16float3 raw0 = (min16float3)t0.SampleLevel(samp, i.uv, 0).rgb;
+            min16float3 re_v = abs(raw0 - raw1);
+            min16float raw_err = (re_v.r + re_v.g + re_v.b) * min16float(0.3333333);
+            min16float3 wd_v = abs((min16float3)out_col - raw1);
+            min16float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * min16float(0.3333333);
+            min16float hud_w = saturate((min16float(0.05) - raw_err) * min16float(28.5))
+                             * saturate((raw_hf - min16float(0.06)) * min16float(12.5))
+                             * saturate((warp_diff - min16float(0.04)) * min16float(16.6));
+            out_col = lerp(out_col, float3(raw1), float(hud_w));
+        }
     } else {
         // Ultra-lean 4-fetch warp using pre-refined 384x224 flow & mask + native RDNA 3.5 FP16 (min16float)!
         min16float4 fl = (min16float4)tFlow.Sample(samp, i.uv);
@@ -834,7 +865,7 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
         } else if let Some((k, v)) = line.split_once('=') {
             let n = v.trim().parse::<i32>().unwrap_or(0);
             match k.trim() {
-                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 4),
+                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 5),
                 "cas_sharp" => cur_cfg.cas_sharp = n != 0,
                 "show_graph" => cur_cfg.show_graph = n != 0,
                 "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
@@ -926,7 +957,7 @@ fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, sho
             if let Some((k, v)) = line.split_once('=') {
                 let n = v.trim().parse::<i32>().unwrap_or(0);
                 match k.trim() {
-                    "mode_idx" => *mode_idx = n.clamp(0, 4),
+                    "mode_idx" => *mode_idx = n.clamp(0, 5),
                     "cas_sharp" => *cas_sharp = n != 0,
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
@@ -1270,6 +1301,8 @@ fn main() {
     let mut active_id_b: u64 = 0;
     let mut ema_pipe_s: f64 = 0.016;
     let mut lag_d_s: f64 = 0.040;
+    let mut lag_ramp: f64 = 1.0; // 0.0=EX (present time), 1.0=full interpolation lag_d_s
+    let mut ramp_dir: i8 = 0;    // +1=ramping IN (0->1 over 0.9s), -1=ramping OUT (1->0 over 0.45s then hide)
     let mut has_uploaded_flow: bool = false;
     let mut is_idle_static: bool = false;
     let mut static_since: Option<Instant> = None;
@@ -1540,7 +1573,7 @@ fn main() {
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 22000);
                             match menu_sel {
-                                0 => { mode_idx = if left { (mode_idx + 4) % 5 } else { (mode_idx + 1) % 5 }; }
+                                0 => { mode_idx = if left { (mode_idx + 5) % 6 } else { (mode_idx + 1) % 6 }; }
                                 1 => {
                                     let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
                                     USE_BLOCK1.store(nxt, Ordering::Relaxed);
@@ -1587,13 +1620,34 @@ fn main() {
         match act {
             1 => {
                 if last_toggle_t.elapsed() > Duration::from_millis(300) {
-                    active = !active;
                     last_toggle_t = Instant::now();
-                    pulse_rumble(&mut rumble_until, if active { 26000 } else { 14000 });
-                    if !active && !menu_open {
-                        window_shown = false;
-                        unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-                    } else if active {
+                    if active && ramp_dir >= 0 {
+                        // Turning FG OFF: if in interpolation mode & live, smoothly ramp lag_d -> 0 via EX over 0.45s!
+                        pulse_rumble(&mut rumble_until, 14000);
+                        if mode_idx == 5 || menu_open || is_idle_static || warmup_frames > 0 || !window_shown {
+                            active = false;
+                            ramp_dir = 0;
+                            lag_ramp = 1.0;
+                            if !menu_open {
+                                window_shown = false;
+                                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                            }
+                            eprintln!("[NPU-FG] Toggled active=false (instant)");
+                        } else {
+                            ramp_dir = -1;
+                            eprintln!("[NPU-FG] Ramping FG OFF smoothly (A->EX->Off)...");
+                        }
+                    } else if active && ramp_dir < 0 {
+                        // Cancel ramp-out and ramp back in smoothly
+                        pulse_rumble(&mut rumble_until, 26000);
+                        ramp_dir = 1;
+                        eprintln!("[NPU-FG] Reversed ramp -> ON");
+                    } else {
+                        // Turning FG ON: start at lag_ramp=0.0 (EX, zero backward jump!) and ramp smoothly to 1.0 over 0.9s
+                        active = true;
+                        lag_ramp = 0.0;
+                        ramp_dir = if mode_idx == 5 { 0 } else { 1 };
+                        pulse_rumble(&mut rumble_until, 26000);
                         window_shown = false;
                         warmup_frames = 3;
                         capture_gen = capture_gen.wrapping_add(1);
@@ -1611,8 +1665,8 @@ fn main() {
                                 }
                             }
                         }
+                        eprintln!("[NPU-FG] Toggled active=true (smooth EX->Interp ramp)");
                     }
-                    eprintln!("[NPU-FG] Toggled active={active}");
                 }
             }
             2 => {
@@ -2063,9 +2117,33 @@ fn main() {
                     graph_ring[63] = ft_ms;
                 }
 
-                // Unified QPC Scene Timeline (S = now_s - D) + 2-slot pair selection with ring-eviction check!
+                // Update smooth EX <-> Interp lag ramp on enable/disable (zero backward jump / zero disable snap!)
+                let tick_dt_s = (ft_ms as f64 / 1000.0).clamp(0.001, 0.050);
+                if ramp_dir > 0 && window_shown {
+                    lag_ramp = (lag_ramp + tick_dt_s / 0.90).min(1.0);
+                    if lag_ramp >= 1.0 {
+                        ramp_dir = 0;
+                    }
+                } else if ramp_dir < 0 {
+                    lag_ramp = (lag_ramp - tick_dt_s / 0.45).max(0.0);
+                    if lag_ramp <= 0.0 {
+                        active = false;
+                        ramp_dir = 0;
+                        lag_ramp = 1.0;
+                        if !menu_open {
+                            window_shown = false;
+                            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                            eprintln!("[NPU-FG] Smooth ramp-out complete (active=false)");
+                            continue;
+                        }
+                        eprintln!("[NPU-FG] Smooth ramp-out complete (active=false, menu open)");
+                    }
+                }
+
+                // Unified QPC Scene Timeline (S = now_s - eff_lag) + 2-slot pair selection with ring-eviction check!
                 let now_s = qpc_now_s();
-                let s_now = now_s - lag_d_s;
+                let eff_lag = if mode_idx == 5 { 0.0 } else { lag_d_s * lag_ramp };
+                let s_now = now_s - eff_lag;
                 let n_slots = if use_two_slots { 2 } else { 1 };
                 let mut alive: [bool; 2] = [false; 2];
                 for idx in 0..n_slots {
@@ -2112,7 +2190,41 @@ fn main() {
                     chosen = best_past.or(best_earliest);
                 }
 
-                let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if let Some(fi) = chosen {
+                // Latest alive flow slot (used for EX120 and for seamless EX <-> Interp ramp bridging!)
+                let mut best_latest: Option<usize> = None;
+                for idx in 0..n_slots {
+                    if !alive[idx] { continue; }
+                    best_latest = match best_latest {
+                        Some(p) if flow_slots[p].qpc_b >= flow_slots[idx].qpc_b => Some(p),
+                        _ => Some(idx),
+                    };
+                }
+
+                let use_ex_bridge = mode_idx == 5
+                    || (ramp_dir != 0 && best_latest.map(|fi| s_now > flow_slots[fi].qpc_b).unwrap_or(false));
+
+                let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if use_ex_bridge {
+                    // Zero-lag forward extrapolation (used permanently in EX120, or briefly during EX<->A120 ramp!)
+                    if let Some(fi) = best_latest {
+                        last_disp_flow_slot = fi;
+                        let fs = flow_slots[fi];
+                        let (base_slot, base_qpc) = if s_now >= fallback_qpc || mode_idx == 5 {
+                            (fallback_slot, fallback_qpc)
+                        } else {
+                            (fs.slot_b, fs.qpc_b)
+                        };
+                        let elapsed = (s_now - base_qpc).max(0.0);
+                        let beta = (elapsed / ema_dt_s.max(0.008)).clamp(0.0, 0.90) as f32;
+                        let prev_sa = if fs.slot_a != base_slot { fs.slot_a } else { fs.slot_b };
+                        if !active || is_idle_static || fs.scene_cut || beta <= 0.04 {
+                            (prev_sa, base_slot, fi, 1.0, 1, base_qpc)
+                        } else {
+                            (prev_sa, base_slot, fi, beta, 3, base_qpc + elapsed)
+                        }
+                    } else {
+                        (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
+                    }
+                } else if let Some(fi) = chosen {
                     last_disp_flow_slot = fi;
                     let fs = flow_slots[fi];
                     let span = (fs.qpc_b - fs.qpc_a).max(0.0);
@@ -2137,18 +2249,17 @@ fn main() {
                         _ => fs.qpc_a + (a as f64) * span,
                     };
                     // Strict intra-generation monotonic P guard (honest P == chosen texture QPC!)
-                    if has_prev_p && p < prev_p_s - 0.0005 {
-                        if fs.qpc_b >= prev_p_s - 0.0005 {
-                            m = 1;
-                            p = fs.qpc_b;
-                            (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
-                        } else {
-                            (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
-                        }
+                    // Only enforce during steady-state interpolation (ramp_dir == 0); never jump to fallback_qpc
+                    // (which is ~66ms ahead of s_now and would create an infinite feedback lock!).
+                    if ramp_dir == 0 && has_prev_p && p < prev_p_s - 0.0005 {
+                        m = 1;
+                        p = fs.qpc_b;
+                        (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
                     } else {
                         (fs.slot_a, fs.slot_b, fi, a, m, p)
                     }
                 } else {
+                    has_prev_p = false;
                     (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
                 };
 
@@ -2173,9 +2284,14 @@ fn main() {
                             mot_repeats += 1;
                         }
                     }
-                    prev_p_s = p_now;
-                    prev_s_s = s_now;
-                    has_prev_p = true;
+                    if use_ex_bridge {
+                        // Do not poison steady-state interpolation monotonic guard with extrapolated future P
+                        has_prev_p = false;
+                    } else if chosen.is_some() {
+                        prev_p_s = p_now;
+                        prev_s_s = s_now;
+                        has_prev_p = true;
+                    }
                 }
 
                 unsafe {
@@ -2185,7 +2301,7 @@ fn main() {
                     ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                     ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
                     ctx.RSSetViewports(Some(&[vp_full]));
-                    ctx.PSSetShader(if mode != 0 { &ps_copy } else { &ps_warp }, None);
+                    ctx.PSSetShader(if mode == 1 || mode == 2 { &ps_copy } else { &ps_warp }, None);
                     ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[
                         Some(srv_ring[disp_sa].clone()), Some(srv_ring[disp_sb].clone()),
@@ -2211,7 +2327,7 @@ fn main() {
                     ctx.Unmap(&cb, 0);
                     ctx.Draw(3, 0);
                     let _ = swap_chain.Present(0, present_flags);
-                    if !window_shown {
+                    if !window_shown && (active || menu_open) {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         window_shown = true;
