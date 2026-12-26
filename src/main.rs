@@ -836,6 +836,9 @@ fn get_foreground_game_exe() -> Option<String> {
             "dwm.exe",
             "armourycrate.exe",
             "armourycrate.usersessionhelper.exe",
+            "armourycratese.usersessionhelper.exe",
+            "gamingservicesui.exe",
+            "pickerhost.exe",
             "acse.exe",
         ];
         if IGNORED.contains(&exe.as_str()) {
@@ -1749,29 +1752,24 @@ fn main() {
             if warmup_frames > 0 {
                 warmup_frames -= 1;
             } else if !is_adaptive && (has_uploaded_flow || !active) {
-                // Fixed 2X / 3X Mode
+                // Fixed 2X / 3X Mode — anchored to acquisition timestamp `now`!
+                // 2X: Interp at t=0.00*dt, Real at t=0.49*dt -> returns to AcquireNextFrame 50% early (ZERO runaway / missed frames!).
+                // 3X: Interp1 at t=0.00*dt, Interp2 at t=0.33*dt, Real at t=0.66*dt -> returns 33% early!
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });
-                let (n_out, gap_between, min_gap_a) = if mode_idx == 1 {
-                    (
-                        3usize,
-                        Duration::from_secs_f64((ema_dt_s * 0.31).clamp(0.0045, 0.0320)),
-                        Duration::from_secs_f64((ema_dt_s * 0.29).clamp(0.0040, 0.0300)),
-                    )
+                let n_out: usize = if mode_idx == 1 { 3 } else { 2 };
+                let step_s = if n_out == 3 {
+                    (ema_dt_s * 0.33).clamp(0.0040, 0.0320)
                 } else {
-                    (
-                        2usize,
-                        Duration::from_secs_f64((ema_dt_s * 0.46).clamp(0.0055, 0.0450)),
-                        Duration::from_secs_f64((ema_dt_s * 0.44).clamp(0.0050, 0.0430)),
-                    )
+                    (ema_dt_s * 0.49).clamp(0.0045, 0.0450)
                 };
 
                 unsafe {
-                    let mut present_pass = |mode: i32, alpha: f32, gap: Duration| {
-                        wait_until(last_present + gap);
+                    let mut present_pass = |mode: i32, alpha: f32, target: Instant| {
+                        wait_until(target);
                         let now_p = Instant::now();
                         let ft_ms = (now_p.duration_since(last_present).as_secs_f64() * 1000.0).clamp(0.5, 40.0) as f32;
                         graph_ring.copy_within(1..64, 0);
@@ -1818,15 +1816,16 @@ fn main() {
                     };
 
                     if !active {
-                        present_pass(1, 1.0, min_gap_a);
+                        present_pass(1, 1.0, now);
                     } else {
                         for k in 1..n_out {
                             let alpha = (k as f32) / (n_out as f32);
                             let pmode = if last_scene_cut || is_idle_static || !flow_fresh { 1 } else { 0 };
-                            let g = if k == 1 { min_gap_a } else { gap_between };
-                            present_pass(pmode, alpha, g);
+                            let target = now + Duration::from_secs_f64(step_s * ((k - 1) as f64));
+                            present_pass(pmode, alpha, target);
                         }
-                        present_pass(1, 1.0, gap_between);
+                        let real_target = now + Duration::from_secs_f64(step_s * ((n_out - 1) as f64));
+                        present_pass(1, 1.0, real_target);
                     }
                 }
             }
