@@ -1241,16 +1241,6 @@ fn main() {
         std::thread::sleep(dur);
     };
 
-    let wait_until = |target: Instant| {
-        let rem = target.saturating_duration_since(Instant::now());
-        if rem > Duration::from_micros(600) {
-            sleep_hr(rem - Duration::from_micros(300));
-        }
-        while Instant::now() < target {
-            std::hint::spin_loop();
-        }
-    };
-
     // Register standard Win32 global hotkeys (zero WH_KEYBOARD_LL hook -> cleaner & anti-cheat friendly!)
     let hotkeys: [(i32, u32); 6] = [
         (1, b'S' as u32), // Ctrl+Alt+S = Toggle FG
@@ -1507,9 +1497,8 @@ fn main() {
             fps_win_out = 0;
         }
 
-        // Acquire next desktop frame: 0ms non-blocking in Adaptive mode so the 72/90/120Hz clock NEVER stalls!
-        let is_adaptive = mode_idx >= 2;
-        let acq_timeout = if is_adaptive { 0 } else { 6 };
+        // Acquire next desktop frame: 0ms non-blocking so the unified fractional clock NEVER stalls or drops game frames!
+        let acq_timeout = 0u32;
         let acquired = unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
@@ -1751,94 +1740,26 @@ fn main() {
 
             if warmup_frames > 0 {
                 warmup_frames -= 1;
-            } else if !is_adaptive && (has_uploaded_flow || !active) {
-                // Fixed 2X / 3X Mode — anchored to acquisition timestamp `now`!
-                // 2X: Interp at t=0.00*dt, Real at t=0.49*dt -> returns to AcquireNextFrame 50% early (ZERO runaway / missed frames!).
-                // 3X: Interp1 at t=0.00*dt, Interp2 at t=0.33*dt, Real at t=0.66*dt -> returns 33% early!
-                let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
-                    | (if active { 2 } else { 0 })
-                    | (if cas_sharp { 4 } else { 0 })
-                    | (if show_graph { 8 } else { 0 })
-                    | (if autostart_on { 16 } else { 0 });
-                let n_out: usize = if mode_idx == 1 { 3 } else { 2 };
-                let step_s = if n_out == 3 {
-                    (ema_dt_s * 0.33).clamp(0.0040, 0.0320)
-                } else {
-                    (ema_dt_s * 0.49).clamp(0.0045, 0.0450)
-                };
-
-                unsafe {
-                    let mut present_pass = |mode: i32, alpha: f32, target: Instant| {
-                        wait_until(target);
-                        let now_p = Instant::now();
-                        let ft_ms = (now_p.duration_since(last_present).as_secs_f64() * 1000.0).clamp(0.5, 40.0) as f32;
-                        graph_ring.copy_within(1..64, 0);
-                        graph_ring[63] = ft_ms;
-
-                        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                        ctx.VSSetShader(&vs, None);
-                        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                        ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
-                        ctx.RSSetViewports(Some(&[vp_full]));
-                        ctx.PSSetShader(if mode == 1 { &ps_copy } else { &ps_warp }, None);
-                        ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                        ctx.PSSetShaderResources(0, Some(&[
-                            Some(srv0.clone()), Some(srv1.clone()),
-                            Some(srv_flow_ref.clone()), Some(srv_mask_ref.clone()),
-                        ]));
-                        let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                        ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
-                        *(m_cb.pData as *mut ParamsCB) = ParamsCB {
-                            res: [width as f32, height as f32],
-                            mode,
-                            show_fps,
-                            real_fps: disp_real_fps,
-                            out_fps: disp_out_fps,
-                            alpha,
-                            mode_idx,
-                            split_mode: if split_mode { 1 } else { 0 },
-                            menu_open: if menu_open { 1 } else { 0 },
-                            menu_sel,
-                            flags: cur_flags,
-                            graph: graph_ring,
-                        };
-                        ctx.Unmap(&cb, 0);
-                        ctx.Draw(3, 0);
-                        let _ = swap_chain.Present(0, present_flags);
-                        last_present = Instant::now();
-                        if !window_shown {
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            window_shown = true;
-                        }
-                        out_frames += 1;
-                        fps_win_out += 1;
-                    };
-
-                    if !active {
-                        present_pass(1, 1.0, now);
-                    } else {
-                        for k in 1..n_out {
-                            let alpha = (k as f32) / (n_out as f32);
-                            let pmode = if last_scene_cut || is_idle_static || !flow_fresh { 1 } else { 0 };
-                            let target = now + Duration::from_secs_f64(step_s * ((k - 1) as f64));
-                            present_pass(pmode, alpha, target);
-                        }
-                        let real_target = now + Duration::from_secs_f64(step_s * ((n_out - 1) as f64));
-                        present_pass(1, 1.0, real_target);
-                    }
-                }
             }
-
             stage_count = stage_count.saturating_add(1);
             pair_start = Instant::now();
         }
 
-        // TRUE Fractional-Clock Adaptive Mode (A72 / A90 / A120): decoupled clock with max 4x multiplier cap (prevents GPU starvation on heavy 20 FPS games!)
-        if is_adaptive && warmup_frames == 0 && (has_uploaded_flow || !active) {
+        // UNIFIED Fractional-Clock Pacing for ALL modes (2X / 3X / A72 / A90 / A120):
+        // Decoupled smooth clock absorbs uneven UE5 frametimes (zero 1.9ms/30ms sawtooth spikes, zero 30/60 runaway!).
+        if warmup_frames == 0 && (has_uploaded_flow || !active) {
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
-            let want_fps: f64 = match mode_idx { 2 => 72.0, 3 => 90.0, _ => 120.0 };
-            let target_fps = want_fps.min((base_fps * 4.0).max(48.0));
+            let target_fps: f64 = if !active {
+                base_fps.clamp(24.0, 60.0)
+            } else {
+                match mode_idx {
+                    0 => (base_fps * 2.0).clamp(24.0, 120.0),
+                    1 => (base_fps * 3.0).clamp(36.0, 120.0),
+                    2 => 72.0_f64.min((base_fps * 4.0).max(48.0)),
+                    3 => 90.0_f64.min((base_fps * 4.0).max(48.0)),
+                    _ => 120.0_f64.min((base_fps * 4.0).max(48.0)),
+                }
+            };
             let target_dt = Duration::from_secs_f64(1.0 / target_fps);
             let now = Instant::now();
             if now >= next_adaptive_tick {
@@ -1909,7 +1830,7 @@ fn main() {
                 }
             }
         } else if !acquired {
-            continue;
+            sleep_hr(Duration::from_millis(2));
         }
     }
 
