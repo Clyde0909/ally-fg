@@ -2004,8 +2004,10 @@ fn main() {
             let now = Instant::now();
             if now >= next_adaptive_tick {
                 let ft_ms = (now.duration_since(last_present).as_secs_f64() * 1000.0).clamp(0.5, 40.0) as f32;
-                graph_ring.copy_within(1..64, 0);
-                graph_ring[63] = ft_ms;
+                if !static_throttle {
+                    graph_ring.copy_within(1..64, 0);
+                    graph_ring[63] = ft_ms;
+                }
 
                 // Unified QPC Scene Timeline (S = now_s - D) + 2-slot pair selection with ring-eviction check!
                 let now_s = qpc_now_s();
