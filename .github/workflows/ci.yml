@@ -83,7 +83,8 @@ jobs:
             exit 1
           }
           Expand-Archive -Path "${{ env.RUNTIME_ASSET }}" -DestinationPath pkg -Force
-          Copy-Item -Path ci_bin\ally_fg.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination pkg\ -Force
+          $exe = (Get-ChildItem ci_bin -Recurse -Filter ally_fg.exe | Select-Object -First 1).FullName
+          Copy-Item -Path $exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination pkg\ -Force
 
           $tag = "${{ github.ref_name }}"
           $zipName = "Ally-FrameGen-$tag-win-x64.zip"
