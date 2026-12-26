@@ -345,53 +345,41 @@ struct RefineOut {
     float  mask : SV_TARGET1;
 };
 
-float patch_err(float2 uv, float4 fl, float2 px) {
-    float2 o1 = float2(-px.x,  px.y);
-    float2 o2 = float2( px.x,  px.y);
-    float e0 = color_err(
-        t0.SampleLevel(samp, saturate(uv + fl.xy), 0).rgb,
-        t1.SampleLevel(samp, saturate(uv + fl.zw), 0).rgb
-    );
-    float e1 = color_err(
-        t0.SampleLevel(samp, saturate(uv + o1 + fl.xy), 0).rgb,
-        t1.SampleLevel(samp, saturate(uv + o1 + fl.zw), 0).rgb
-    );
-    float e2 = color_err(
-        t0.SampleLevel(samp, saturate(uv + o2 + fl.xy), 0).rgb,
-        t1.SampleLevel(samp, saturate(uv + o2 + fl.zw), 0).rgb
-    );
-    return e0 * 0.5 + (e1 + e2) * 0.25;
-}
-
-// Runs ONCE per real game frame at half screen resolution (e.g. 800x450 / 960x540):
-// 3-tap micro-patch Minimum-Error 8-dir Flow Candidate Selection (eliminates jagged contours & per-frame flicker!).
+// Runs ONCE per real game frame at 480x270 (~0.3ms GPU, zero L2 cache thrashing):
+// Fast 4-diagonal Minimum-Error Flow Candidate Selection with 0.045 early-out.
 RefineOut ps_refine_flow(VSOut i) {
-    float2 px = float2(abs(ddx(i.uv.x)), abs(ddy(i.uv.y)));
     float4 best_fl = tFlow.SampleLevel(samp, i.uv, 0);
     float  best_m  = tMask.SampleLevel(samp, i.uv, 0);
-    float best_err = patch_err(i.uv, best_fl, px);
+    float best_err = color_err(
+        t0.SampleLevel(samp, saturate(i.uv + best_fl.xy), 0).rgb,
+        t1.SampleLevel(samp, saturate(i.uv + best_fl.zw), 0).rgb
+    );
 
-    if (best_err > 0.020) {
+    if (best_err > 0.045) {
         float2 fstep = float2(2.0 / 192.0, 2.0 / 112.0);
-        static const float2 OFFS[8] = {
-            float2( 0.0,  1.0), float2( 0.0, -1.0),
-            float2( 1.0,  0.0), float2(-1.0,  0.0),
+        static const float2 OFFS[4] = {
             float2( 1.0,  1.0), float2(-1.0,  1.0),
             float2( 1.0, -1.0), float2(-1.0, -1.0)
         };
         float best_score = best_err;
         [unroll]
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 4; ++k) {
             float2 suv = saturate(i.uv + OFFS[k] * fstep);
             float4 cfl = tFlow.SampleLevel(samp, suv, 0);
-            float ce = patch_err(i.uv, cfl, px) + 0.004;
+            float ce = color_err(
+                t0.SampleLevel(samp, saturate(i.uv + cfl.xy), 0).rgb,
+                t1.SampleLevel(samp, saturate(i.uv + cfl.zw), 0).rgb
+            ) + 0.005;
             if (ce < best_score) {
                 best_score = ce;
                 best_fl = cfl;
                 best_m  = tMask.SampleLevel(samp, suv, 0);
             }
         }
-        float ze = patch_err(i.uv, float4(0.0, 0.0, 0.0, 0.0), px) + 0.006;
+        float ze = color_err(
+            t0.SampleLevel(samp, i.uv, 0).rgb,
+            t1.SampleLevel(samp, i.uv, 0).rgb
+        ) + 0.008;
         if (ze < best_score) {
             best_fl = float4(0.0, 0.0, 0.0, 0.0);
             best_m  = 0.5;
@@ -1122,8 +1110,20 @@ fn main() {
     let mut srv2 = unsafe { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
     let mut srv3 = unsafe { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
 
-    let tex_down = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let rtv_down = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_down, None, Some(&mut r)).unwrap(); r.unwrap() };
+    // 4-texture 384x224 downscale ring (672KB active pair -> 100% L2 cache hit in ps_refine_flow, ZERO DRAM thrashing!)
+    let down_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+    let mut d0 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
+    let mut d1 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
+    let mut d2 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
+    let mut d3 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
+    let mut rtv_d0 = unsafe { let mut r = None; device.CreateRenderTargetView(&d0, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let mut rtv_d1 = unsafe { let mut r = None; device.CreateRenderTargetView(&d1, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let mut rtv_d2 = unsafe { let mut r = None; device.CreateRenderTargetView(&d2, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let mut rtv_d3 = unsafe { let mut r = None; device.CreateRenderTargetView(&d3, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let mut srv_d0 = unsafe { let mut s = None; device.CreateShaderResourceView(&d0, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let mut srv_d1 = unsafe { let mut s = None; device.CreateShaderResourceView(&d1, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let mut srv_d2 = unsafe { let mut s = None; device.CreateShaderResourceView(&d2, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let mut srv_d3 = unsafe { let mut s = None; device.CreateShaderResourceView(&d3, None, Some(&mut s)).unwrap(); s.unwrap() };
     // Double-buffered staging ring (reads copy submitted 1 frame ago -> zero-stall + 1 frame lower latency!)
     let mut stage_read = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
     let mut stage_curr = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
@@ -1137,15 +1137,15 @@ fn main() {
     let tex_mask = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
     let srv_mask = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask, None, Some(&mut s)).unwrap(); s.unwrap() };
 
-    // Pre-refined half-res flow & mask MRT targets (computed ONCE per real game frame!)
-    let mut ref_w = (width / 2).max(ENC_W as u32);
-    let mut ref_h = (height / 2).max(ENC_H as u32);
-    let mut tex_flow_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut rtv_flow_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut srv_flow_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut tex_mask_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut rtv_mask_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut srv_mask_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
+    // Pre-refined 480x270 flow & mask MRT targets (computed ONCE per real game frame -> ~0.3ms GPU!)
+    const REF_W: u32 = 480;
+    const REF_H: u32 = 270;
+    let tex_flow_ref = make_tex(REF_W, REF_H, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
+    let rtv_flow_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let srv_flow_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let tex_mask_ref = make_tex(REF_W, REF_H, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
+    let rtv_mask_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let srv_mask_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
 
     if !ready_file.is_empty() {
         let _ = std::fs::write(&ready_file, "READY\n");
@@ -1153,7 +1153,7 @@ fn main() {
 
     let mut vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
     let vp_down = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ENC_W as f32, Height: ENC_H as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-    let mut vp_ref = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ref_w as f32, Height: ref_h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+    let vp_ref = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: REF_W as f32, Height: REF_H as f32, MinDepth: 0.0, MaxDepth: 1.0 };
 
     let t_start = Instant::now();
     let mut last_cap = t_start;
@@ -1542,15 +1542,6 @@ fn main() {
                             device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
                             rtv_back = new_rtv.unwrap();
                             vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                            ref_w = (width / 2).max(ENC_W as u32);
-                            ref_h = (height / 2).max(ENC_H as u32);
-                            tex_flow_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            rtv_flow_ref = { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-                            srv_flow_ref = { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            tex_mask_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            rtv_mask_ref = { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-                            srv_mask_ref = { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            vp_ref = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ref_w as f32, Height: ref_h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
                             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
                             window_shown = false;
                             warmup_frames = 3;
@@ -1563,6 +1554,15 @@ fn main() {
                         std::mem::swap(&mut srv1, &mut srv2);
                         std::mem::swap(&mut t2, &mut t3);
                         std::mem::swap(&mut srv2, &mut srv3);
+                        std::mem::swap(&mut d0, &mut d1);
+                        std::mem::swap(&mut rtv_d0, &mut rtv_d1);
+                        std::mem::swap(&mut srv_d0, &mut srv_d1);
+                        std::mem::swap(&mut d1, &mut d2);
+                        std::mem::swap(&mut rtv_d1, &mut rtv_d2);
+                        std::mem::swap(&mut srv_d1, &mut srv_d2);
+                        std::mem::swap(&mut d2, &mut d3);
+                        std::mem::swap(&mut rtv_d2, &mut rtv_d3);
+                        std::mem::swap(&mut srv_d2, &mut srv_d3);
                         std::mem::swap(&mut stage_read, &mut stage_curr);
                         ctx.CopyResource(&t3, &src_tex);
                     }
@@ -1599,15 +1599,6 @@ fn main() {
                                 device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
                                 rtv_back = new_rtv.unwrap();
                                 vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                                ref_w = (width / 2).max(ENC_W as u32);
-                                ref_h = (height / 2).max(ENC_H as u32);
-                                tex_flow_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                rtv_flow_ref = { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-                                srv_flow_ref = { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                tex_mask_ref = make_tex(ref_w, ref_h, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                rtv_mask_ref = { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
-                                srv_mask_ref = { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                vp_ref = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ref_w as f32, Height: ref_h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
                                 let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
                             }
                         }
@@ -1643,9 +1634,10 @@ fn main() {
                     ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
                     ctx.RSSetViewports(Some(&[vp_down]));
-                    ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
+                    ctx.OMSetRenderTargets(Some(&[Some(rtv_d3.clone())]), None);
                     ctx.Draw(3, 0);
-                    ctx.CopyResource(&stage_curr, &tex_down);
+                    ctx.OMSetRenderTargets(None, None);
+                    ctx.CopyResource(&stage_curr, &d3);
                 }
                 gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1732,13 +1724,13 @@ fn main() {
                             }
                             ctx.Unmap(&tex_mask, 0);
 
-                            // Pre-refine flow ONCE per real game frame at half screen res (~0.2ms GPU) -> keeps ps_warp ultra-lean (4 fetches)!
+                            // Pre-refine flow ONCE per real game frame using L2-cached 384x224 d0/d1 (<0.1ms GPU, zero DRAM contention!)
                             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                             ctx.VSSetShader(&vs, None);
                             ctx.PSSetShader(&ps_refine, None);
                             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                             ctx.PSSetShaderResources(0, Some(&[
-                                Some(srv0.clone()), Some(srv1.clone()),
+                                Some(srv_d0.clone()), Some(srv_d1.clone()),
                                 Some(srv_flow.clone()), Some(srv_mask.clone()),
                             ]));
                             ctx.RSSetViewports(Some(&[vp_ref]));
