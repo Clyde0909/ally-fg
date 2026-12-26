@@ -54,6 +54,8 @@ Texture2D t0 : register(t0);
 Texture2D t1 : register(t1);
 Texture2D<float4> tFlow : register(t2);
 Texture2D<float> tMask : register(t3);
+Texture2D td0 : register(t4);
+Texture2D td1 : register(t5);
 SamplerState samp : register(s0);
 
 cbuffer Params : register(b0) {
@@ -417,7 +419,32 @@ float4 ps_warp(VSOut i) : SV_TARGET {
                                  smoothstep(min16float(6.0), min16float(18.0), fb_err) * min16float(0.75));
         min16float sharp_m = smoothstep(min16float(0.32), min16float(0.68), m_alpha);
         min16float final_m = lerp(m_alpha, sharp_m, ghost_w);
-        // Apply screen-edge validity weights (if one source is off-screen, seamlessly favor the in-bounds source)
+
+        // 1. Universal thin static HUD / crosshair ghost-copy killer (only runs on ~5% mismatched pixels!):
+        // Static at source (|t0(uv)-t1(uv)| small) AND high-freq vs 384x224 L2-cached td -> unmistakable thin HUD/crosshair!
+        if (best_err > min16float(0.06)) {
+            float2 suv0 = saturate(uv0);
+            float2 suv1 = saturate(uv1);
+            min16float3 s0_t1 = (min16float3)t1.SampleLevel(samp, suv0, 0).rgb;
+            min16float3 s1_t0 = (min16float3)t0.SampleLevel(samp, suv1, 0).rgb;
+            min16float3 d0_0  = (min16float3)td0.SampleLevel(samp, suv0, 0).rgb;
+            min16float3 d1_1  = (min16float3)td1.SampleLevel(samp, suv1, 0).rgb;
+            min16float3 da0 = abs(best_c0 - s0_t1);
+            min16float3 da1 = abs(best_c1 - s1_t0);
+            min16float3 dh0 = abs(best_c0 - d0_0);
+            min16float3 dh1 = abs(best_c1 - d1_1);
+            min16float e_at_0 = (da0.r + da0.g + da0.b) * min16float(0.3333333);
+            min16float e_at_1 = (da1.r + da1.g + da1.b) * min16float(0.3333333);
+            min16float hf0 = (dh0.r + dh0.g + dh0.b) * min16float(0.3333333);
+            min16float hf1 = (dh1.r + dh1.g + dh1.b) * min16float(0.3333333);
+            min16float err_gate = saturate((best_err - min16float(0.06)) * min16float(20.0));
+            min16float is_hud_0 = saturate((min16float(0.06) - e_at_0) * min16float(25.0)) * saturate((hf0 - min16float(0.06)) * min16float(12.5)) * err_gate;
+            min16float is_hud_1 = saturate((min16float(0.06) - e_at_1) * min16float(25.0)) * saturate((hf1 - min16float(0.06)) * min16float(12.5)) * err_gate;
+            v0 *= (min16float(1.0) - is_hud_0);
+            v1 *= (min16float(1.0) - is_hud_1);
+        }
+
+        // Apply screen-edge & HUD-ghost validity weights (if one source is off-screen or hit a static HUD ghost, favor the clean source)
         min16float w0 = final_m * v0;
         min16float w1 = (min16float(1.0) - final_m) * v1;
         min16float wsum = w0 + w1;
@@ -442,6 +469,23 @@ float4 ps_warp(VSOut i) : SV_TARGET {
             float cas_att = (1.0 - float(ghost_w * final_m)) * float(v1);
             float3 wt = (-0.145 * cas_att) * sqrt(amp);
             out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
+        }
+
+        // 2. Universal 1:1 thin static HUD / 1-2px crosshair lock (post-CAS, zero hardcoded coordinates!)
+        min16float3 raw1 = (min16float3)t1.SampleLevel(samp, i.uv, 0).rgb;
+        min16float3 d1_c = (min16float3)td1.SampleLevel(samp, i.uv, 0).rgb;
+        min16float3 rhf_v = abs(raw1 - d1_c);
+        min16float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * min16float(0.3333333);
+        if (raw_hf > min16float(0.06)) {
+            min16float3 raw0 = (min16float3)t0.SampleLevel(samp, i.uv, 0).rgb;
+            min16float3 re_v = abs(raw0 - raw1);
+            min16float raw_err = (re_v.r + re_v.g + re_v.b) * min16float(0.3333333);
+            min16float3 wd_v = abs((min16float3)out_col - raw1);
+            min16float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * min16float(0.3333333);
+            min16float hud_w = saturate((min16float(0.05) - raw_err) * min16float(28.5))
+                             * saturate((raw_hf - min16float(0.06)) * min16float(12.5))
+                             * saturate((warp_diff - min16float(0.04)) * min16float(16.6));
+            out_col = lerp(out_col, float3(raw1), float(hud_w));
         }
     }
 
@@ -1778,6 +1822,7 @@ fn main() {
                 let sw = stage_wr;
                 stage_wr ^= 1;
                 unsafe {
+                    ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
                     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     ctx.VSSetShader(&vs, None);
                     ctx.PSSetShader(&ps_down, None);
@@ -1877,8 +1922,8 @@ fn main() {
                                 }
                                 ctx.Unmap(&tex_mask, 0);
 
-                                // Unbind SRVs before binding flow_ref[wr_f] as RTV (avoids D3D11 SRV/RTV hazard!)
-                                ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+                                // Unbind SRVs (t0..t5) before binding flow_ref[wr_f] / d_ring as RTV (avoids D3D11 SRV/RTV hazard!)
+                                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
                                 ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                                 ctx.VSSetShader(&vs, None);
                                 ctx.PSSetShader(&ps_refine, None);
@@ -2125,6 +2170,7 @@ fn main() {
                 }
 
                 unsafe {
+                    ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
                     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     ctx.VSSetShader(&vs, None);
                     ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
@@ -2135,6 +2181,7 @@ fn main() {
                     ctx.PSSetShaderResources(0, Some(&[
                         Some(srv_ring[disp_sa].clone()), Some(srv_ring[disp_sb].clone()),
                         Some(srv_flow_ref[disp_fslot].clone()), Some(srv_mask_ref[disp_fslot].clone()),
+                        Some(srv_d_ring[disp_sa].clone()), Some(srv_d_ring[disp_sb].clone()),
                     ]));
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
                     ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
