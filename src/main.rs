@@ -70,7 +70,7 @@ cbuffer Params : register(b0) {
     int uRealFps;
     int uOutFps;
     float uAlpha;
-    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X
+    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
@@ -127,12 +127,13 @@ int menu_char(int row, int col) {
     int sh = (uFlags & 4);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
-    if (row == 0) { // MODE : 2X / 3X / 4X / A72 / A90 / A120
+    if (row == 0) { // MODE : 2X / 3X / 4X / A60 / A72 / A90 / A120
         static const int L[7] = {20, 22, 14, 15, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (uModeIdx == 0) { if (col == 9) return 2; if (col == 10) return 27; return 11; }
         if (uModeIdx == 1) { if (col == 9) return 3; if (col == 10) return 27; return 11; }
         if (uModeIdx == 5) { if (col == 9) return 4; if (col == 10) return 27; return 11; }
+        if (uModeIdx == 6) { if (col == 9) return 12; if (col == 10) return 6; if (col == 11) return 0; return 11; }
         if (uModeIdx == 2) { if (col == 9) return 12; if (col == 10) return 7; if (col == 11) return 2; return 11; }
         if (uModeIdx == 3) { if (col == 9) return 12; if (col == 10) return 9; if (col == 11) return 0; return 11; }
         if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
@@ -872,7 +873,7 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
         } else if let Some((k, v)) = line.split_once('=') {
             let n = v.trim().parse::<i32>().unwrap_or(0);
             match k.trim() {
-                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 5),
+                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 6),
                 "cas_sharp" => cur_cfg.cas_sharp = n != 0,
                 "show_graph" => cur_cfg.show_graph = n != 0,
                 "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
@@ -964,7 +965,7 @@ fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, sho
             if let Some((k, v)) = line.split_once('=') {
                 let n = v.trim().parse::<i32>().unwrap_or(0);
                 match k.trim() {
-                    "mode_idx" => *mode_idx = n.clamp(0, 5),
+                    "mode_idx" => *mode_idx = n.clamp(0, 6),
                     "cas_sharp" => *cas_sharp = n != 0,
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
@@ -1625,10 +1626,10 @@ fn main() {
                             pulse_rumble(&mut rumble_until, 22000);
                             match menu_sel {
                                 0 => {
-                                    // Menu order: 2X(0) -> 3X(1) -> 4X(5) -> A72(2) -> A90(3) -> A120(4) (keeps profile IDs backward-compatible!)
-                                    const ORDER: [i32; 6] = [0, 1, 5, 2, 3, 4];
+                                    // Menu order: 2X(0) -> 3X(1) -> 4X(5) -> A60(6) -> A72(2) -> A90(3) -> A120(4)
+                                    const ORDER: [i32; 7] = [0, 1, 5, 6, 2, 3, 4];
                                     let pos = ORDER.iter().position(|&m| m == mode_idx).unwrap_or(0);
-                                    mode_idx = ORDER[if left { (pos + 5) % 6 } else { (pos + 1) % 6 }];
+                                    mode_idx = ORDER[if left { (pos + 6) % 7 } else { (pos + 1) % 7 }];
                                 }
                                 1 => {
                                     let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
@@ -2160,6 +2161,7 @@ fn main() {
                     0 => (base_fps * 2.0).clamp(24.0, 120.0),
                     1 => (base_fps * 3.0).clamp(36.0, 120.0),
                     5 => (base_fps * 4.0).clamp(48.0, 120.0),
+                    6 => 60.0,
                     2 => 72.0,
                     3 => 90.0,
                     _ => 120.0,
