@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod ort_npu;
 
 use ort_npu::{NpuFlowEngine, ENC_H, ENC_W, FLOW_H, FLOW_W};
@@ -8,7 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, WPARAM,
+};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -18,11 +23,11 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, OpenProcess,
-    QueryFullProcessImageNameW, SetEvent, SetPriorityClass, SetThreadPriority, SetWaitableTimer,
-    WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-    HIGH_PRIORITY_CLASS, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    THREAD_PRIORITY_HIGHEST,
+    CreateEventW, CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread,
+    OpenProcess, QueryFullProcessImageNameW, SetEvent, SetPriorityClass, SetThreadPriority,
+    SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -240,8 +245,10 @@ float3 draw_frametime_graph(float3 base, float2 pos) {
     float ft = (lane == 0) ? v.x : ((lane == 1) ? v.y : ((lane == 2) ? v.z : v.w));
     int h = int(clamp(ft / 33.3, 0.0, 1.0) * 25.0);
 
-    float3 bar_col = (ft < 16.8) ? float3(0.22, 0.95, 0.45)
-                   : ((ft < 22.5) ? float3(1.0, 0.85, 0.20) : float3(1.0, 0.30, 0.25));
+    // Adaptive color relative to current output FPS (green = steady pacing, yellow = mild jitter, red = real spike!)
+    float target_ft = 1000.0 / float(max(uOutFps, 24));
+    float3 bar_col = (ft <= target_ft * 1.25) ? float3(0.22, 0.95, 0.45)
+                   : ((ft <= target_ft * 1.55) ? float3(1.0, 0.85, 0.20) : float3(1.0, 0.30, 0.25));
     if (iy == h || iy == h - 1) {
         return bar_col;
     }
@@ -968,7 +975,33 @@ fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, sho
     }
 }
 
+fn show_msg_box(title: &str, msg: &str, is_error: bool) {
+    let mut t: Vec<u16> = title.encode_utf16().collect();
+    t.push(0);
+    let mut m: Vec<u16> = msg.encode_utf16().collect();
+    m.push(0);
+    let flags = MB_OK | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        let _ = MessageBoxW(HWND(std::ptr::null_mut()), PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags);
+    }
+}
+
 fn main() {
+    // Prevent accidental double-launch when double-clicking npu_fg.exe
+    let _single_instance_mutex = unsafe {
+        let h = CreateMutexW(None, false, w!("Local\\NPU_FG_SingleInstance_v1")).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            show_msg_box(
+                "NPU FrameGen",
+                "NPU FrameGen is already running in the system tray.\n\nPress Alt+PageUp (or View+R3) to toggle FrameGen, or Alt+PageDown (View+Menu) to open the menu.",
+                false,
+            );
+            if let Some(mh) = h { let _ = CloseHandle(mh); }
+            return;
+        }
+        h
+    };
+
     let args: Vec<String> = std::env::args().collect();
     let mut duration_s: f64 = 0.0;
     let mut show_fps: i32 = 1;
@@ -1103,7 +1136,25 @@ fn main() {
             }
         }
     });
-    rx_init.recv().unwrap().expect("Failed to init XDNA 2 NPU engine");
+    match rx_init.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            eprintln!("[NPU-FG] Startup error: {err}");
+            show_msg_box(
+                "NPU FrameGen — Startup Error",
+                &format!(
+                    "Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}\n\nPlease make sure:\n1. onnxruntime.dll and rife_*_ctx.onnx are in the same folder as npu_fg.exe\n2. You are on Windows 11 with an AMD XDNA 2 NPU and Windows ML AMD NPU EP installed."
+                ),
+                true,
+            );
+            return;
+        }
+        Err(err) => {
+            eprintln!("[NPU-FG] NPU worker channel closed: {err}");
+            show_msg_box("NPU FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
+            return;
+        }
+    }
 
     // 2. Create D3D11 Device + DXGI Desktop Duplication (keep adapter for clean re-enum on mode switch!)
     let (device, ctx, adapter, mut dup, mut width, mut height) = unsafe {
