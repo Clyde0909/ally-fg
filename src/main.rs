@@ -74,7 +74,7 @@ cbuffer Params : register(b0) {
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
-    int uFlags; // bit0=block1, bit1=fg_on, bit2=cas_sharp, bit3=show_graph, bit4=autostart_on
+    int uFlags; // bit0=block1, bit1=fg_on, bit3=show_graph, bit4=autostart_on
     float4 uGraph[16]; // 64 recent frametime samples in ms
 };
 
@@ -119,12 +119,11 @@ bool sample_glyph(int g, int cx, int cy) {
 }
 
 int menu_char(int row, int col) {
-    // 8 rows: MODE / FLOW / SHARP / SPLIT / GRAPH / FPS / BOOT / FG
+    // 7 rows: MODE / FLOW / SPLIT / GRAPH / FPS / BOOT / FG
     if (col == 0) return (row == uMenuSel) ? 30 : 11;
     if (col == 1) return 11;
     int b1 = (uFlags & 1);
     int fg = (uFlags & 2);
-    int sh = (uFlags & 4);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
     if (row == 0) { // MODE : 2X / 3X / 4X / A60 / A72 / A90 / A120
@@ -146,42 +145,35 @@ int menu_char(int row, int col) {
         if (col == 10) return (b1 != 0) ? 1 : 0;
         return 11;
     }
-    if (row == 2) { // SHARP: OFF / ON
-        static const int L[7] = {24, 31, 12, 32, 23, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (sh != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    if (row == 3) { // SPLIT: OFF / ON
+    if (row == 2) { // SPLIT: OFF / ON
         static const int L[7] = {24, 23, 19, 18, 25, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uSplit != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 4) { // GRAPH: ON / OFF
+    if (row == 3) { // GRAPH: ON / OFF
         static const int L[7] = {17, 32, 12, 23, 31, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (gr != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 5) { // FPS  : ON / OFF
+    if (row == 4) { // FPS  : ON / OFF
         static const int L[7] = {16, 23, 24, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (uShowFps != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 6) { // BOOT : ON / OFF
+    if (row == 5) { // BOOT : ON / OFF
         static const int L[7] = {13, 22, 22, 25, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (au != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 7) { // FG   : ON / OFF
+    if (row == 6) { // FG   : ON / OFF
         static const int L[7] = {16, 17, 11, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
@@ -194,14 +186,14 @@ int menu_char(int row, int col) {
 float3 draw_menu_hud(float3 base, float2 pos) {
     int mx = int(pos.x) - 14;
     int my = int(pos.y) - 52;
-    if (mx < 0 || my < 0 || mx >= 196 || my >= 217) return base;
+    if (mx < 0 || my < 0 || mx >= 196 || my >= 192) return base;
 
-    bool border = (mx == 0 || my == 0 || mx == 195 || my == 216);
+    bool border = (mx == 0 || my == 0 || mx == 195 || my == 191);
     float3 bg = border ? float3(0.28, 0.72, 0.95) : float3(0.03, 0.04, 0.07);
     float3 col = lerp(base, bg, border ? 0.90 : 0.80);
 
     int ry = my - 10;
-    if (ry < 0 || ry >= 200) return col;
+    if (ry < 0 || ry >= 175) return col;
     int row = ry / 25;
     int ly = ry - row * 25;
     if (row == uMenuSel) {
@@ -339,22 +331,10 @@ float4 sample_flow_bilateral(float2 uv, float3 center_col) {
     return acc / wsum;
 }
 
-// Ultra-lightweight pixel shader for Real Frame A (uMode==2) or B (uMode==1) with identical CAS parity!
+// Ultra-lightweight 1-fetch pixel shader for Real Frame A (uMode==2) or B (uMode==1)
 float4 ps_copy(VSOut i) : SV_TARGET {
     bool use_t0 = (uMode == 2);
     float3 out_col = use_t0 ? t0.Sample(samp, i.uv).rgb : t1.Sample(samp, i.uv).rgb;
-    if ((uFlags & 4) != 0 && (uFlags & 2) != 0 && (uSplit == 0 || i.uv.x <= 0.5)) {
-        float2 px = 1.0 / uRes;
-        float3 n = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( 0.0, -px.y))).rgb : t1.Sample(samp, saturate(i.uv + float2( 0.0, -px.y))).rgb;
-        float3 s = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( 0.0,  px.y))).rgb : t1.Sample(samp, saturate(i.uv + float2( 0.0,  px.y))).rgb;
-        float3 w = use_t0 ? t0.Sample(samp, saturate(i.uv + float2(-px.x,  0.0))).rgb : t1.Sample(samp, saturate(i.uv + float2(-px.x,  0.0))).rgb;
-        float3 e = use_t0 ? t0.Sample(samp, saturate(i.uv + float2( px.x,  0.0))).rgb : t1.Sample(samp, saturate(i.uv + float2( px.x,  0.0))).rgb;
-        float3 mn = min(out_col, min(min(n, s), min(w, e)));
-        float3 mx = max(out_col, max(max(n, s), max(w, e)));
-        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 0.001));
-        float3 wt = -0.145 * sqrt(amp);
-        out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
-    }
     if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
@@ -495,22 +475,7 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         }
         out_col = float3(lerp(best_c1, best_c0, final_m));
 
-        // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, attenuated on disocclusions & OOB B!)
-        if ((uFlags & 4) != 0) {
-            float2 px = 1.0 / uRes;
-            float3 n = t1.Sample(samp, saturate(uv1 + float2( 0.0, -px.y))).rgb;
-            float3 s = t1.Sample(samp, saturate(uv1 + float2( 0.0,  px.y))).rgb;
-            float3 w = t1.Sample(samp, saturate(uv1 + float2(-px.x,  0.0))).rgb;
-            float3 e = t1.Sample(samp, saturate(uv1 + float2( px.x,  0.0))).rgb;
-            float3 mn = min(out_col, min(min(n, s), min(w, e)));
-            float3 mx = max(out_col, max(max(n, s), max(w, e)));
-            float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 0.001));
-            float cas_att = (1.0 - float(ghost_w * final_m)) * float(v1);
-            float3 wt = (-0.145 * cas_att) * sqrt(amp);
-            out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
-        }
-
-        // 2. Universal 1:1 thin static HUD / 1-2px crosshair lock (post-CAS, zero hardcoded coordinates!)
+        // 2. Universal 1:1 thin static HUD / 1-2px crosshair lock (zero hardcoded coordinates!)
         min16float3 raw1 = (min16float3)t1.SampleLevel(samp, i.uv, 0).rgb;
         min16float3 d1_c = (min16float3)td1.SampleLevel(samp, i.uv, 0).rgb;
         min16float3 rhf_v = abs(raw1 - d1_c);
@@ -830,7 +795,6 @@ fn set_autostart(enable: bool) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct ProfileCfg {
     mode_idx: i32,
-    cas_sharp: bool,
     show_graph: bool,
     show_fps: i32,
     use_b1: bool,
@@ -848,7 +812,6 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
     let mut cur_key: Option<String> = None;
     let mut cur_cfg = ProfileCfg {
         mode_idx: 0,
-        cas_sharp: false,
         show_graph: true,
         show_fps: 1,
         use_b1: false,
@@ -865,7 +828,6 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
             cur_key = Some(line[1..line.len() - 1].trim().to_ascii_lowercase());
             cur_cfg = ProfileCfg {
                 mode_idx: 0,
-                cas_sharp: false,
                 show_graph: true,
                 show_fps: 1,
                 use_b1: false,
@@ -874,7 +836,6 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
             let n = v.trim().parse::<i32>().unwrap_or(0);
             match k.trim() {
                 "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 6),
-                "cas_sharp" => cur_cfg.cas_sharp = n != 0,
                 "show_graph" => cur_cfg.show_graph = n != 0,
                 "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
                 "use_b1" => cur_cfg.use_b1 = n != 0,
@@ -892,9 +853,8 @@ fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
     let mut out = String::from("# NPU-FG Per-Game Auto-Profiles (managed automatically)\n");
     for (exe, cfg) in profiles {
         out.push_str(&format!(
-            "\n[{exe}]\nmode_idx={}\ncas_sharp={}\nshow_graph={}\nshow_fps={}\nuse_b1={}\n",
+            "\n[{exe}]\nmode_idx={}\nshow_graph={}\nshow_fps={}\nuse_b1={}\n",
             cfg.mode_idx,
-            if cfg.cas_sharp { 1 } else { 0 },
             if cfg.show_graph { 1 } else { 0 },
             cfg.show_fps,
             if cfg.use_b1 { 1 } else { 0 },
@@ -949,24 +909,22 @@ fn get_foreground_game_exe() -> Option<String> {
     }
 }
 
-fn save_cfg(mode_idx: i32, cas_sharp: bool, show_graph: bool, show_fps: i32, use_b1: bool) {
+fn save_cfg(mode_idx: i32, show_graph: bool, show_fps: i32, use_b1: bool) {
     let txt = format!(
-        "mode_idx={mode_idx}\ncas_sharp={}\nshow_graph={}\nshow_fps={show_fps}\nuse_b1={}\n",
-        if cas_sharp { 1 } else { 0 },
+        "mode_idx={mode_idx}\nshow_graph={}\nshow_fps={show_fps}\nuse_b1={}\n",
         if show_graph { 1 } else { 0 },
         if use_b1 { 1 } else { 0 },
     );
     let _ = std::fs::write(cfg_path(), txt);
 }
 
-fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, show_fps: &mut i32, use_b1: &mut bool) {
+fn load_cfg(mode_idx: &mut i32, show_graph: &mut bool, show_fps: &mut i32, use_b1: &mut bool) {
     if let Ok(txt) = std::fs::read_to_string(cfg_path()) {
         for line in txt.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let n = v.trim().parse::<i32>().unwrap_or(0);
                 match k.trim() {
                     "mode_idx" => *mode_idx = n.clamp(0, 6),
-                    "cas_sharp" => *cas_sharp = n != 0,
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
                     "use_b1" => *use_b1 = n != 0,
@@ -1007,8 +965,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut duration_s: f64 = 0.0;
     let mut show_fps: i32 = 1;
-    let mut mode_idx: i32 = 0; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120
-    let mut cas_sharp: bool = false;
+    let mut mode_idx: i32 = 0; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
     let mut show_graph: bool = true;
     let mut autostart_on: bool = is_autostart_enabled();
     AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
@@ -1020,7 +977,7 @@ fn main() {
     let mut mode_override: Option<i32> = None;
 
     let mut use_b1_init: bool = false;
-    load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
+    load_cfg(&mut mode_idx, &mut show_graph, &mut show_fps, &mut use_b1_init);
     USE_BLOCK1.store(use_b1_init, Ordering::Relaxed);
 
     let mut i = 1;
@@ -1452,15 +1409,14 @@ fn main() {
     let persist_settings = |profiles: &mut BTreeMap<String, ProfileCfg>,
                             current_game_exe: &Option<String>,
                             mode_idx: i32,
-                            cas_sharp: bool,
                             show_graph: bool,
                             show_fps: i32,
                             use_b1: bool| {
-        save_cfg(mode_idx, cas_sharp, show_graph, show_fps, use_b1);
+        save_cfg(mode_idx, show_graph, show_fps, use_b1);
         if let Some(exe) = current_game_exe {
             profiles.insert(
                 exe.clone(),
-                ProfileCfg { mode_idx, cas_sharp, show_graph, show_fps, use_b1 },
+                ProfileCfg { mode_idx, show_graph, show_fps, use_b1 },
             );
             save_profiles(profiles);
         }
@@ -1539,12 +1495,11 @@ fn main() {
                         if mode_override.is_none() {
                             mode_idx = prof.mode_idx;
                         }
-                        cas_sharp = prof.cas_sharp;
                         show_graph = prof.show_graph;
                         show_fps = prof.show_fps;
                         USE_BLOCK1.store(prof.use_b1, Ordering::Relaxed);
                         eprintln!(
-                            "[NPU-FG] Loaded profile [{exe}]: mode={mode_idx} b1={} sharp={cas_sharp} graph={show_graph} fps={show_fps}",
+                            "[NPU-FG] Loaded profile [{exe}]: mode={mode_idx} b1={} graph={show_graph} fps={show_fps}",
                             prof.use_b1
                         );
                     } else {
@@ -1614,11 +1569,11 @@ fn main() {
                 if menu_open {
                     if last_nav_t.elapsed() > Duration::from_millis(180) {
                         if up {
-                            menu_sel = (menu_sel + 7) % 8;
+                            menu_sel = (menu_sel + 6) % 7;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if down {
-                            menu_sel = (menu_sel + 1) % 8;
+                            menu_sel = (menu_sel + 1) % 7;
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 12000);
                         } else if left || right || btn_a {
@@ -1636,22 +1591,20 @@ fn main() {
                                     USE_BLOCK1.store(nxt, Ordering::Relaxed);
                                     eprintln!("[NPU-FG] Flow={}", if nxt { "B0+B1" } else { "B0" });
                                 }
-                                2 => { cas_sharp = !cas_sharp; }
-                                3 => { split_mode = !split_mode; }
-                                4 => { show_graph = !show_graph; }
-                                5 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
-                                6 => {
+                                2 => { split_mode = !split_mode; }
+                                3 => { show_graph = !show_graph; }
+                                4 => { show_fps = if show_fps != 0 { 0 } else { 1 }; }
+                                5 => {
                                     autostart_on = set_autostart(!autostart_on);
                                     AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
                                 }
-                                7 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
+                                6 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
                             persist_settings(
                                 &mut profiles,
                                 &current_game_exe,
                                 mode_idx,
-                                cas_sharp,
                                 show_graph,
                                 show_fps,
                                 USE_BLOCK1.load(Ordering::Relaxed),
@@ -1729,13 +1682,13 @@ fn main() {
             2 => {
                 mode_idx = 0;
                 pulse_rumble(&mut rumble_until, 18000);
-                persist_settings(&mut profiles, &current_game_exe, mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
                 eprintln!("[NPU-FG] Mode=2X");
             }
             3 => {
                 mode_idx = 1;
                 pulse_rumble(&mut rumble_until, 24000);
-                persist_settings(&mut profiles, &current_game_exe, mode_idx, cas_sharp, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
                 eprintln!("[NPU-FG] Mode=3X");
             }
             4 => { eprintln!("[NPU-FG] Exiting on Ctrl+Alt+Q."); should_quit = true; }
@@ -2323,7 +2276,6 @@ fn main() {
 
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
-                    | (if cas_sharp { 4 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });
 

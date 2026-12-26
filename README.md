@@ -39,10 +39,10 @@ On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryze
 - **Zero-Injection Universal Overlay:** Works on any **Borderless / Windowed** game via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `Hardware: Independent Flip`). Standard Win32 `RegisterHotKey` (no `WH_KEYBOARD_LL` global keyboard hook).
 - **Unified Decoupled Fractional Clock:** Smooth jitter-absorbing pacing for all 7 modes — **`2X` / `3X` / `4X` / `A60` / `A72` / `A90` / `A120`** — powered by Windows 11 High-Resolution Waitable Timers (0% CPU spin).
 - **True 0% Idle + 30 Hz Static Screen Throttle:** Releases DXGI Desktop Duplication when FG is OFF, and drops repeated `Present` calls to 30 Hz after 0.6 s of confirmed static screen (pause/menus/desktop) while keeping capture & XInput wakeup `<= 4 ms`.
-- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically detects the active game `.exe` and loads/saves its preferred `MODE / FLOW / SHARP / GRAPH / FPS` settings.
+- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically detects the active game `.exe` and loads/saves its preferred `MODE / FLOW / GRAPH / FPS` settings.
 - **In-Game Overlay & Polish:**
   - Lossless-Scaling-style FPS pill (`real / out`) + Gamescope-style live frametime graph (adaptive colors relative to target output FPS).
-  - **8-row Gamepad Menu (`View + Menu` / `Alt + PageDown`):** `MODE`, `FLOW` (`B0/B1`), `SHARP` (AMD CAS with parity on real & generated frames), `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
+  - **7-row Gamepad Menu (`View + Menu` / `Alt + PageDown`):** `MODE`, `FLOW` (`B0/B1`), `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
   - **No console window**, single-instance guard, friendly startup error dialogs, system tray icon, auto-discovery of `Microsoft.WinML.AMD.NPU.EP.Framework*`, and automatic resolution-switch recovery.
 
 ---
