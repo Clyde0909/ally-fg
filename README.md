@@ -1,35 +1,24 @@
-<p align="center">
-  <img src="assets/icon.png" width="84" alt="">
-</p>
-
-<h1 align="center">Ally FrameGen</h1>
+<h1 align="center"><img src="assets/icon.png" width="48" align="absmiddle" alt=""> &nbsp;Ally FrameGen</h1>
 
 <p align="center">
-  <strong>More FPS on screen at low power settings.</strong><br>
-  Built for the ROG Xbox Ally X and other Windows 11 handhelds with an AMD XDNA 2 NPU.
+  <strong>More FPS. Same power budget.</strong><br>
+  NPU-powered frame generation for the ROG Xbox Ally X and other Windows 11 handhelds with AMD XDNA 2.
 </p>
 
 <p align="center">
-  <a href="assets/menu-fh6.png"><img src="assets/ally-x.png" width="896" alt="ROG Xbox Ally X showing the Ally FrameGen menu, FPS counter and frame-time graph over a nighttime race in Forza Horizon 6. Open the full-size menu preview."></a>
+  <a href="assets/menu-fh6.png"><img src="assets/ally-x.png" width="620" alt="ROG Xbox Ally X running Forza Horizon 6 with the Ally FrameGen overlay. View the menu up close."></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sdil87/ally-fg/releases/latest"><img src="assets/download.svg" width="300" alt="Download for Windows x64 from the latest GitHub release"></a>
-</p>
-
-<p align="center">
-  <a href="#install"><strong>Install</strong></a> &nbsp; · &nbsp;
-  <a href="#uninstall"><strong>Uninstall</strong></a> &nbsp; · &nbsp;
-  <a href="#controls">Controls</a> &nbsp; · &nbsp;
-  <a href="#fps-and-frame-times">Read the graph</a> &nbsp; · &nbsp;
-  <a href="#try-it-on-youtube">YouTube</a> &nbsp; · &nbsp;
-  <a href="#performance-at-13-w">Benchmarks</a> &nbsp; · &nbsp;
+  <a href="#install"><strong>Install</strong></a> &nbsp;·&nbsp;
+  <a href="#uninstall">Uninstall</a> &nbsp;·&nbsp;
+  <a href="#controls">Controls</a> &nbsp;·&nbsp;
+  <a href="#which-mode-should-i-use">Modes</a> &nbsp;·&nbsp;
+  <a href="#performance-at-13-w">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#common-questions">FAQ</a>
 </p>
 
-Ally FrameGen was built for gaming on the go. If you like to play at **13–17 W**, you can keep that power setting and get smoother motion by adding frames between the ones your game renders.
-
-To keep GPU overhead low, the app runs motion estimation on your AMD chip’s AI processor (the **NPU**). The GPU still captures and draws frames, so the game’s own FPS can drop, especially when the GPU is already busy.
+At **13–17 W**, Ally FrameGen uses your NPU to estimate motion and adds frames for smoother gameplay. The GPU still captures and displays frames, so the game's own FPS can drop.
 
 ## What you need
 
