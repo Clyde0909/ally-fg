@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  RUNTIME_TAG: runtime-v1
+  RUNTIME_ASSET: Ally-FrameGen-Runtime-XDNA2-v1-win-x64.zip
+  RUNTIME_SHA256: 5430F3FDBE924F9E7FE943AEA0185D5A16EAB8AE48407DDAA36E406C04C8EBDC
+
 jobs:
   build:
     runs-on: windows-latest
@@ -35,7 +40,7 @@ jobs:
       - name: Build release binary (--locked)
         run: cargo build --release --locked
 
-      - name: Compute SHA256
+      - name: Compute EXE SHA256
         shell: pwsh
         run: |
           $h = (Get-FileHash target\release\ally_fg.exe -Algorithm SHA256).Hash
@@ -57,11 +62,39 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download build artifact
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download CI-built ally_fg.exe
         uses: actions/download-artifact@v4
         with:
           name: ally_fg-win-x64
-          path: dist
+          path: ci_bin
+
+      - name: Download & verify pinned runtime pack (${{ env.RUNTIME_TAG }})
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Path pkg, dist -Force | Out-Null
+          gh release download "${{ env.RUNTIME_TAG }}" --pattern "${{ env.RUNTIME_ASSET }}" --dir .
+          $actual = (Get-FileHash "${{ env.RUNTIME_ASSET }}" -Algorithm SHA256).Hash
+          if ($actual -ne "${{ env.RUNTIME_SHA256 }}") {
+            Write-Error "Runtime SHA-256 mismatch! Expected ${{ env.RUNTIME_SHA256 }}, got $actual"
+            exit 1
+          }
+          Expand-Archive -Path "${{ env.RUNTIME_ASSET }}" -DestinationPath pkg -Force
+          Copy-Item ci_bin\ally_fg.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md pkg\ -Force
+
+          $tag = "${{ github.ref_name }}"
+          $zipName = "Ally-FrameGen-$tag-win-x64.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "pkg\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hZip = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+          $hExe = (Get-FileHash pkg\ally_fg.exe -Algorithm SHA256).Hash
+          "$hZip  $zipName`r`n$hExe  ally_fg.exe" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
@@ -71,5 +104,5 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
-            dist/ally_fg.exe
-            dist/ally_fg.exe.sha256
+            dist/Ally-FrameGen-*-win-x64.zip
+            dist/SHA256SUMS.txt
