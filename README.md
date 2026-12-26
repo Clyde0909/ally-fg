@@ -18,7 +18,9 @@
   <a href="#common-questions">FAQ</a>
 </p>
 
-At **13–17 W**, Ally FrameGen uses your NPU to estimate motion and adds frames for smoother gameplay. The GPU still captures and displays frames, so the game's own FPS can drop.
+- **More GPU headroom for your game.** The NPU handles AI motion estimation to keep GPU overhead low.
+- **No DLL swaps or injection.** Ally FrameGen runs as a separate overlay and leaves your game files untouched.
+- **Designed for responsive controls.** A short render queue helps limit the delay between input and what you see.
 
 ## What you need
 

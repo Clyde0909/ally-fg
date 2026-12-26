@@ -1031,6 +1031,31 @@ fn main() {
     let b0_model = base_dir.join("rife_block0_384x224_ctx.onnx").to_string_lossy().into_owned();
     let b1_model = base_dir.join("rife_block1_384x224_ctx.onnx").to_string_lossy().into_owned();
     let cache_dir = base_dir.to_string_lossy().into_owned();
+
+    // Friendly pre-flight checks before spawning NPU thread (no cryptic WindowsApps Error 126!)
+    let mut missing_files = Vec::new();
+    if !Path::new(&ort_dll).exists() { missing_files.push("onnxruntime.dll"); }
+    if !Path::new(&enc_model).exists() { missing_files.push("rife_encode_384x224_ctx.onnx"); }
+    if !Path::new(&b0_model).exists() { missing_files.push("rife_block0_384x224_ctx.onnx"); }
+    if !missing_files.is_empty() {
+        let list = missing_files.join("\n  • ");
+        show_msg_box(
+            "Ally FrameGen — Missing Files",
+            &format!(
+                "Some required runtime files were not found next to ally_fg.exe:\n\n  • {list}\n\nPlease extract the full Ally FrameGen release ZIP into one folder and keep all files together."
+            ),
+            true,
+        );
+        return;
+    }
+    if !Path::new(&vitis_dll).exists() {
+        show_msg_box(
+            "Ally FrameGen — AMD XDNA 2 NPU Not Found",
+            "A compatible AMD XDNA 2 NPU runtime was not found on this PC.\n\nAlly FrameGen is built for Windows 11 handhelds and PCs with an AMD XDNA 2 NPU — such as the ROG Xbox Ally X (Ryzen AI Z2 Extreme) or Ryzen AI 300 series.\n\nIf you are on a supported device, please install the latest AMD NPU driver and Windows 11 updates (Windows ML AMD NPU Execution Provider).",
+            true,
+        );
+        return;
+    }
     eprintln!("[NPU] Auto-discovered VitisAI EP: {vitis_dll}");
 
     let npu_thread = std::thread::spawn(move || {
