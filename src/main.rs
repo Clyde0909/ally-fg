@@ -65,7 +65,7 @@ cbuffer Params : register(b0) {
     int uRealFps;
     int uOutFps;
     float uAlpha;
-    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=EX120
+    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
@@ -122,15 +122,14 @@ int menu_char(int row, int col) {
     int sh = (uFlags & 4);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
-    if (row == 0) { // MODE : 2X / 3X / A72 / A90 / A120 / EX120
+    if (row == 0) { // MODE : 2X / 3X / A72 / A90 / A120
         static const int L[7] = {20, 22, 14, 15, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (uModeIdx == 0) { if (col == 9) return 2; if (col == 10) return 27; return 11; }
         if (uModeIdx == 1) { if (col == 9) return 3; if (col == 10) return 27; return 11; }
         if (uModeIdx == 2) { if (col == 9) return 12; if (col == 10) return 7; if (col == 11) return 2; return 11; }
         if (uModeIdx == 3) { if (col == 9) return 12; if (col == 10) return 9; if (col == 11) return 0; return 11; }
-        if (uModeIdx == 4) { if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0; return 11; }
-        if (col == 9) return 15; if (col == 10) return 27; if (col == 11) return 1; if (col == 12) return 2; if (col == 13) return 0;
+        if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
         return 11;
     }
     if (row == 1) { // FLOW : B0 / B1
@@ -865,7 +864,7 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
         } else if let Some((k, v)) = line.split_once('=') {
             let n = v.trim().parse::<i32>().unwrap_or(0);
             match k.trim() {
-                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 5),
+                "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 4),
                 "cas_sharp" => cur_cfg.cas_sharp = n != 0,
                 "show_graph" => cur_cfg.show_graph = n != 0,
                 "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
@@ -957,7 +956,7 @@ fn load_cfg(mode_idx: &mut i32, cas_sharp: &mut bool, show_graph: &mut bool, sho
             if let Some((k, v)) = line.split_once('=') {
                 let n = v.trim().parse::<i32>().unwrap_or(0);
                 match k.trim() {
-                    "mode_idx" => *mode_idx = n.clamp(0, 5),
+                    "mode_idx" => *mode_idx = n.clamp(0, 4),
                     "cas_sharp" => *cas_sharp = n != 0,
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
@@ -1573,7 +1572,7 @@ fn main() {
                             last_nav_t = Instant::now();
                             pulse_rumble(&mut rumble_until, 22000);
                             match menu_sel {
-                                0 => { mode_idx = if left { (mode_idx + 5) % 6 } else { (mode_idx + 1) % 6 }; }
+                                0 => { mode_idx = if left { (mode_idx + 4) % 5 } else { (mode_idx + 1) % 5 }; }
                                 1 => {
                                     let nxt = !USE_BLOCK1.load(Ordering::Relaxed);
                                     USE_BLOCK1.store(nxt, Ordering::Relaxed);
@@ -1624,7 +1623,7 @@ fn main() {
                     if active && ramp_dir >= 0 {
                         // Turning FG OFF: if in interpolation mode & live, smoothly ramp lag_d -> 0 via EX over 0.45s!
                         pulse_rumble(&mut rumble_until, 14000);
-                        if mode_idx == 5 || menu_open || is_idle_static || warmup_frames > 0 || !window_shown {
+                        if menu_open || is_idle_static || warmup_frames > 0 || !window_shown {
                             active = false;
                             ramp_dir = 0;
                             lag_ramp = 1.0;
@@ -1646,7 +1645,7 @@ fn main() {
                         // Turning FG ON: start at lag_ramp=0.0 (EX, zero backward jump!) and ramp smoothly to 1.0 over 0.9s
                         active = true;
                         lag_ramp = 0.0;
-                        ramp_dir = if mode_idx == 5 { 0 } else { 1 };
+                        ramp_dir = 1;
                         pulse_rumble(&mut rumble_until, 26000);
                         window_shown = false;
                         warmup_frames = 3;
@@ -2142,7 +2141,7 @@ fn main() {
 
                 // Unified QPC Scene Timeline (S = now_s - eff_lag) + 2-slot pair selection with ring-eviction check!
                 let now_s = qpc_now_s();
-                let eff_lag = if mode_idx == 5 { 0.0 } else { lag_d_s * lag_ramp };
+                let eff_lag = lag_d_s * lag_ramp;
                 let s_now = now_s - eff_lag;
                 let n_slots = if use_two_slots { 2 } else { 1 };
                 let mut alive: [bool; 2] = [false; 2];
@@ -2200,15 +2199,14 @@ fn main() {
                     };
                 }
 
-                let use_ex_bridge = mode_idx == 5
-                    || (ramp_dir != 0 && best_latest.map(|fi| s_now > flow_slots[fi].qpc_b).unwrap_or(false));
+                let use_ex_bridge = ramp_dir != 0 && best_latest.map(|fi| s_now > flow_slots[fi].qpc_b).unwrap_or(false);
 
                 let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if use_ex_bridge {
-                    // Zero-lag forward extrapolation (used permanently in EX120, or briefly during EX<->A120 ramp!)
+                    // Brief forward extrapolation bridge ONLY during smooth enable/disable ramp!
                     if let Some(fi) = best_latest {
                         last_disp_flow_slot = fi;
                         let fs = flow_slots[fi];
-                        let (base_slot, base_qpc) = if s_now >= fallback_qpc || mode_idx == 5 {
+                        let (base_slot, base_qpc) = if s_now >= fallback_qpc {
                             (fallback_slot, fallback_qpc)
                         } else {
                             (fs.slot_b, fs.qpc_b)
