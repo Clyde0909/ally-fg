@@ -72,8 +72,12 @@ pub struct NpuFlowEngine {
     pub mask: Vec<f32>,    // [112 * 192] R32F
     pub last_scene_cut: bool,
     pub last_is_static: bool,
+    pub last_pair_a: u64,
+    pub last_pair_b: u64,
     pub has_b1: bool,
     primed: bool,
+    prev_gen: u64,
+    prev_frame_id: u64,
     enc_in_name: CString,
     enc_out_name: CString,
     b0_in_name: CString,
@@ -139,8 +143,12 @@ impl NpuFlowEngine {
                 mask: vec![0.5; FLOW_H * FLOW_W],
                 last_scene_cut: false,
                 last_is_static: false,
+                last_pair_a: 0,
+                last_pair_b: 0,
                 has_b1: false,
                 primed: false,
+                prev_gen: 0,
+                prev_frame_id: 0,
                 enc_in_name: CString::new(if is_v426 { "/ifnet/Slice_3_output_0" } else { "/Reshape_11_output_0" }).unwrap(),
                 enc_out_name: CString::new(if is_v426 { "/ifnet/encode/cnn3/ConvTranspose_output_0" } else { "/encode/cnn3/ConvTranspose_output_0" }).unwrap(),
                 b0_in_name: CString::new(if is_v426 { "/ifnet/block0/Resize_output_0" } else { "/block0/Resize_output_0" }).unwrap(),
@@ -332,12 +340,17 @@ impl NpuFlowEngine {
         Ok(())
     }
 
-    pub fn process_frame(&mut self, bgra: &[u8], row_pitch: usize, use_b1: bool) -> Result<bool, String> {
+    pub fn process_frame(&mut self, gen: u64, frame_id: u64, bgra: &[u8], row_pitch: usize, use_b1: bool) -> Result<bool, String> {
+        if gen != self.prev_gen {
+            self.primed = false;
+            self.prev_gen = gen;
+            self.prev_frame_id = 0;
+        }
         Self::bgra_to_planar_rgb(bgra, row_pitch, &mut self.x_curr);
 
         // Fast strided Scene-Cut & Static/Duplicate Detection (~0.02ms CPU):
         // - mean_diff > 0.22: cutscene / menu cut -> skip warp
-        // - mean_diff < 0.0025: static/duplicate frame -> skip NPU (saves battery & prevents Andromeda DWM false FPS!)
+        // - mean_diff < 0.0008: static/duplicate frame -> skip NPU (do NOT overwrite prev_frame_id!)
         if self.primed {
             let mut sad = 0.0f32;
             let mut cnt = 0u32;
@@ -353,6 +366,8 @@ impl NpuFlowEngine {
             self.last_scene_cut = mean_diff > 0.22;
             self.last_is_static = mean_diff < 0.0008;
             if self.last_is_static {
+                self.last_pair_a = self.prev_frame_id;
+                self.last_pair_b = frame_id;
                 return Ok(true); // Auto-Idle: skip both NPU passes when screen is truly static!
             }
         } else {
@@ -372,6 +387,7 @@ impl NpuFlowEngine {
         if !self.primed {
             std::mem::swap(&mut self.x_prev, &mut self.x_curr);
             std::mem::swap(&mut self.f_prev, &mut self.f_curr);
+            self.prev_frame_id = frame_id;
             self.primed = true;
             return Ok(false);
         }
@@ -580,8 +596,11 @@ impl NpuFlowEngine {
             }
         }
 
+        self.last_pair_a = self.prev_frame_id;
+        self.last_pair_b = frame_id;
         std::mem::swap(&mut self.x_prev, &mut self.x_curr);
         std::mem::swap(&mut self.f_prev, &mut self.f_curr);
+        self.prev_frame_id = frame_id;
         Ok(true)
     }
 }

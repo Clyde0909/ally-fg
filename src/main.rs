@@ -671,7 +671,9 @@ fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
 }
 
 struct NpuResult {
-    frame_id: u64,
+    gen: u64,
+    pair_a: u64,
+    pair_b: u64,
     ready: bool,
     scene_cut: bool,
     is_static: bool,
@@ -679,6 +681,7 @@ struct NpuResult {
     flow_i16: Vec<i16>,
     mask_u8: Vec<u8>,
     npu_ms: f64,
+    done_at: Instant,
 }
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -888,6 +891,7 @@ fn main() {
     let mut start_hidden: bool = false;
     let mut stats_out = String::new();
     let mut ready_file = String::new();
+    let mut pipeline_mode: u8 = 2; // 0=baseline, 1=exp_a (async NPU recv), 2=exp_ab (early staging + async NPU recv)
 
     let mut use_b1_init: bool = false;
     load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
@@ -900,6 +904,14 @@ fn main() {
             "--mult" if i + 1 < args.len() => {
                 let m = args[i + 1].parse::<i32>().unwrap_or(2);
                 mode_idx = if m == 3 { 1 } else { 0 };
+                i += 1;
+            }
+            "--pipeline" if i + 1 < args.len() => {
+                pipeline_mode = match args[i + 1].as_str() {
+                    "baseline" | "0" => 0,
+                    "a" | "1" => 1,
+                    _ => 2,
+                };
                 i += 1;
             }
             "--start-hidden" => { start_hidden = true; }
@@ -918,8 +930,8 @@ fn main() {
         timeBeginPeriod(1);
     }
 
-    // 1. Spawn dedicated XDNA 2 NPU Worker Thread with frame_id tagging & recycled compact buffers
-    let (tx_in, rx_in) = mpsc::sync_channel::<(u64, Vec<u8>, Vec<i16>, Vec<u8>)>(1);
+    // 1. Spawn dedicated XDNA 2 NPU Worker Thread with (gen, frame_id) pair tagging & recycled compact buffers
+    let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<i16>, Vec<u8>)>(1);
     let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
     let (tx_init, rx_init) = mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -954,10 +966,11 @@ fn main() {
                 return;
             }
         };
-        while let Ok((frame_id, bgra, mut flow_buf, mut mask_buf)) = rx_in.recv() {
+        while let Ok((gen, frame_id, bgra, mut flow_buf, mut mask_buf)) = rx_in.recv() {
             let t0 = Instant::now();
-            let ready = npu.process_frame(&bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)).unwrap_or(false);
-            let npu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ready = npu.process_frame(gen, frame_id, &bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)).unwrap_or(false);
+            let done_at = Instant::now();
+            let npu_ms = done_at.duration_since(t0).as_secs_f64() * 1000.0;
             if ready && !npu.last_is_static {
                 for (dst, &src) in flow_buf.iter_mut().zip(npu.flow_uv.iter()) {
                     *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -967,7 +980,9 @@ fn main() {
                 }
             }
             let msg = NpuResult {
-                frame_id,
+                gen,
+                pair_a: npu.last_pair_a,
+                pair_b: npu.last_pair_b,
                 ready,
                 scene_cut: npu.last_scene_cut,
                 is_static: npu.last_is_static,
@@ -975,6 +990,7 @@ fn main() {
                 flow_i16: flow_buf,
                 mask_u8: mask_buf,
                 npu_ms,
+                done_at,
             };
             if tx_out.send(msg).is_err() {
                 break;
@@ -1102,38 +1118,62 @@ fn main() {
         }
     };
 
-    // 4-texture GPU ring + double-buffered staging (exact temporal alignment, 1 full frame less latency!):
-    // t0 = F_{k-3}, t1 = F_{k-2} (matches NPU flow(F_{k-3}->F_{k-2})!), t2 = F_{k-1}, t3 = F_k
-    let mut t0 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-    let mut srv0 = unsafe { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv1 = unsafe { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv2 = unsafe { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv3 = unsafe { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
-
-    // 4-texture 384x224 downscale ring (672KB active pair -> 100% L2 cache hit in ps_refine_flow, ZERO DRAM thrashing!)
+    // 4-slot indexed GPU ring + 2-slot staging ring with exact (gen, frame_id, timestamp) contract!
+    let mut t_ring: [ID3D11Texture2D; 4] = std::array::from_fn(|_| {
+        make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
+    });
+    let mut srv_ring: [ID3D11ShaderResourceView; 4] = std::array::from_fn(|idx| unsafe {
+        let mut s = None;
+        device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
+        s.unwrap()
+    });
     let down_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-    let mut d0 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
-    let mut d1 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
-    let mut d2 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
-    let mut d3 = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0);
-    let mut rtv_d0 = unsafe { let mut r = None; device.CreateRenderTargetView(&d0, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut rtv_d1 = unsafe { let mut r = None; device.CreateRenderTargetView(&d1, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut rtv_d2 = unsafe { let mut r = None; device.CreateRenderTargetView(&d2, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut rtv_d3 = unsafe { let mut r = None; device.CreateRenderTargetView(&d3, None, Some(&mut r)).unwrap(); r.unwrap() };
-    let mut srv_d0 = unsafe { let mut s = None; device.CreateShaderResourceView(&d0, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv_d1 = unsafe { let mut s = None; device.CreateShaderResourceView(&d1, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv_d2 = unsafe { let mut s = None; device.CreateShaderResourceView(&d2, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let mut srv_d3 = unsafe { let mut s = None; device.CreateShaderResourceView(&d3, None, Some(&mut s)).unwrap(); s.unwrap() };
-    // Double-buffered staging ring (reads copy submitted 1 frame ago -> zero-stall + 1 frame lower latency!)
-    let mut stage_read = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
-    let mut stage_curr = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
-    let mut stage_count: u32 = 0;
+    let d_ring: [ID3D11Texture2D; 4] = std::array::from_fn(|_| {
+        make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0)
+    });
+    let rtv_d_ring: [ID3D11RenderTargetView; 4] = std::array::from_fn(|idx| unsafe {
+        let mut r = None;
+        device.CreateRenderTargetView(&d_ring[idx], None, Some(&mut r)).unwrap();
+        r.unwrap()
+    });
+    let srv_d_ring: [ID3D11ShaderResourceView; 4] = std::array::from_fn(|idx| unsafe {
+        let mut s = None;
+        device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s)).unwrap();
+        s.unwrap()
+    });
+    let t_init_ring = Instant::now();
+    let mut ring_id: [u64; 4] = [0; 4];
+    let mut ring_gen: [u64; 4] = [0; 4];
+    let mut ring_t: [Instant; 4] = [t_init_ring; 4];
+    let mut ring_wr: usize = 0;
+
+    let stage_tex: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+        make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)
+    });
+    let mut stage_id: [u64; 2] = [0; 2];
+    let mut stage_gen: [u64; 2] = [0; 2];
+    let mut stage_t: [Instant; 2] = [t_init_ring; 2];
+    let mut stage_pending: [bool; 2] = [false; 2];
+    let mut stage_wr: usize = 0;
+
+    let mut capture_gen: u64 = 1;
+    let mut active_slot_a: usize = 0;
+    let mut active_slot_b: usize = 0;
+    let mut active_id_b: u64 = 0;
+    let mut active_t_a: Instant = t_init_ring;
+    let mut active_t_b: Instant = t_init_ring;
     let mut has_uploaded_flow: bool = false;
     let mut flow_fresh: bool = false;
     let mut is_idle_static: bool = false;
+
+    let mut lat_log_t = Instant::now();
+    let mut scene_age_sum: f64 = 0.0;
+    let mut scene_age_cnt: u64 = 0;
+    let mut recv_wait_sum: f64 = 0.0;
+    let mut stage_wait_sum: f64 = 0.0;
+    let mut stage_wait_cnt: u64 = 0;
+    let mut npu_win_sum: f64 = 0.0;
+    let mut npu_win_cnt: u64 = 0;
 
     let tex_flow = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R16G16B16A16_SNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
     let srv_flow = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow, None, Some(&mut s)).unwrap(); s.unwrap() };
@@ -1418,6 +1458,11 @@ fn main() {
                     } else if active {
                         window_shown = false;
                         warmup_frames = 3;
+                        capture_gen = capture_gen.wrapping_add(1);
+                        stage_pending = [false; 2];
+                        has_uploaded_flow = false;
+                        flow_fresh = false;
+                        active_id_b = 0;
                         unsafe {
                             if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
                             dup = None;
@@ -1499,6 +1544,7 @@ fn main() {
 
         // Acquire next desktop frame: 0ms non-blocking so the unified fractional clock NEVER stalls or drops game frames!
         let acq_timeout = 0u32;
+        let mut acquired_slot: usize = 0;
         let acquired = unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
@@ -1518,14 +1564,14 @@ fn main() {
                             eprintln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, sd.Width, sd.Height);
                             width = sd.Width;
                             height = sd.Height;
-                            t0 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                            srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
-                            srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
+                            t_ring = std::array::from_fn(|_| {
+                                make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
+                            });
+                            srv_ring = std::array::from_fn(|idx| {
+                                let mut s = None;
+                                device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
+                                s.unwrap()
+                            });
                             ctx.OMSetRenderTargets(None, None);
                             drop(rtv_back);
                             let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1537,26 +1583,16 @@ fn main() {
                             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
                             window_shown = false;
                             warmup_frames = 3;
+                            capture_gen = capture_gen.wrapping_add(1);
+                            stage_pending = [false; 2];
+                            has_uploaded_flow = false;
+                            flow_fresh = false;
+                            active_id_b = 0;
                         }
-                        // Rotate 4-texture ring (t0 <- t1 <- t2 <- t3) & 2-slot staging BEFORE writing new F_k into t3
-                        // so BOTH Fixed 2X/3X and Adaptive A72/A90/A120 bind the exact (F_{k-3}, F_{k-2}) matching flow!
-                        std::mem::swap(&mut t0, &mut t1);
-                        std::mem::swap(&mut srv0, &mut srv1);
-                        std::mem::swap(&mut t1, &mut t2);
-                        std::mem::swap(&mut srv1, &mut srv2);
-                        std::mem::swap(&mut t2, &mut t3);
-                        std::mem::swap(&mut srv2, &mut srv3);
-                        std::mem::swap(&mut d0, &mut d1);
-                        std::mem::swap(&mut rtv_d0, &mut rtv_d1);
-                        std::mem::swap(&mut srv_d0, &mut srv_d1);
-                        std::mem::swap(&mut d1, &mut d2);
-                        std::mem::swap(&mut rtv_d1, &mut rtv_d2);
-                        std::mem::swap(&mut srv_d1, &mut srv_d2);
-                        std::mem::swap(&mut d2, &mut d3);
-                        std::mem::swap(&mut rtv_d2, &mut rtv_d3);
-                        std::mem::swap(&mut srv_d2, &mut srv_d3);
-                        std::mem::swap(&mut stage_read, &mut stage_curr);
-                        ctx.CopyResource(&t3, &src_tex);
+                        let slot = ring_wr;
+                        ring_wr = (ring_wr + 1) & 3;
+                        ctx.CopyResource(&t_ring[slot], &src_tex);
+                        acquired_slot = slot;
                     }
                 }
                 if let Some(ref d) = dup { let _ = d.ReleaseFrame(); }
@@ -1567,6 +1603,11 @@ fn main() {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     window_shown = false;
                     dup = None;
+                    capture_gen = capture_gen.wrapping_add(1);
+                    stage_pending = [false; 2];
+                    has_uploaded_flow = false;
+                    flow_fresh = false;
+                    active_id_b = 0;
                     std::thread::sleep(Duration::from_millis(250));
                     if let Ok(out) = adapter.EnumOutputs(0) {
                         if let Ok(desc) = out.GetDesc() {
@@ -1575,14 +1616,14 @@ fn main() {
                             if nw > 0 && nh > 0 && (nw != width || nh != height) {
                                 eprintln!("[DX11] Mode switched {}x{} -> {}x{}, resizing before re-dup!", width, height, nw, nh);
                                 width = nw; height = nh;
-                                t0 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                t1 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                t2 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                t3 = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0);
-                                srv0 = { let mut s = None; device.CreateShaderResourceView(&t0, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                srv1 = { let mut s = None; device.CreateShaderResourceView(&t1, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                srv2 = { let mut s = None; device.CreateShaderResourceView(&t2, None, Some(&mut s)).unwrap(); s.unwrap() };
-                                srv3 = { let mut s = None; device.CreateShaderResourceView(&t3, None, Some(&mut s)).unwrap(); s.unwrap() };
+                                t_ring = std::array::from_fn(|_| {
+                                    make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
+                                });
+                                srv_ring = std::array::from_fn(|idx| {
+                                    let mut s = None;
+                                    device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
+                                    s.unwrap()
+                                });
                                 ctx.OMSetRenderTargets(None, None);
                                 drop(rtv_back);
                                 let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
@@ -1606,6 +1647,7 @@ fn main() {
                 false
             }
         };
+
         if acquired {
             let now = Instant::now();
             let dt = now.duration_since(last_cap).as_secs_f64().clamp(0.008, 0.100);
@@ -1614,135 +1656,187 @@ fn main() {
             real_frames += 1;
             fps_win_real += 1;
 
-            // 1-3. Only run GPU downscale, staging readback, NPU optical flow & flow refinement when FG is ACTIVE!
-            // When !active && menu_open, skip all NPU/GPU flow work (0% NPU, near-0% GPU).
+            ring_id[acquired_slot] = real_frames;
+            ring_gen[acquired_slot] = capture_gen;
+            ring_t[acquired_slot] = now;
+            if !active {
+                active_slot_a = acquired_slot;
+                active_slot_b = acquired_slot;
+                active_t_a = now;
+                active_t_b = now;
+            }
+
             if active {
-                // 1. Enqueue async GPU Downscale F_k -> stage_curr
+                // Enqueue async GPU Downscale F_k -> d_ring[acquired_slot] -> stage_tex[stage_wr]
                 let t_g0 = Instant::now();
+                let sw = stage_wr;
+                stage_wr ^= 1;
                 unsafe {
                     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     ctx.VSSetShader(&vs, None);
                     ctx.PSSetShader(&ps_down, None);
                     ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
+                    ctx.PSSetShaderResources(0, Some(&[Some(srv_ring[acquired_slot].clone())]));
                     ctx.RSSetViewports(Some(&[vp_down]));
-                    ctx.OMSetRenderTargets(Some(&[Some(rtv_d3.clone())]), None);
+                    ctx.OMSetRenderTargets(Some(&[Some(rtv_d_ring[acquired_slot].clone())]), None);
                     ctx.Draw(3, 0);
                     ctx.OMSetRenderTargets(None, None);
-                    ctx.CopyResource(&stage_curr, &d3);
+                    ctx.CopyResource(&stage_tex[sw], &d_ring[acquired_slot]);
+                    if pipeline_mode == 2 {
+                        // Experiment B: flush once after CopyResource so GPU starts DMA immediately!
+                        ctx.Flush();
+                    }
                 }
                 gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
-
-                // 2. NON-BLOCKING check for previous NPU result
-                let mut prev_npu = if in_flight {
-                    match rx_out.try_recv() {
-                        Ok(r) => { in_flight = false; Some(r) }
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(ref mut r) = prev_npu {
-                    std::mem::swap(&mut bgra_pool, &mut r.bgra_recycled);
-                }
-
-                // 3. NON-BLOCKING readback of stage_read (only dispatch when NPU worker is idle!)
-                if stage_count >= 1 && !in_flight {
-                    let mapped_ok = unsafe {
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        let hr = ctx.Map(&stage_read, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
-                        if hr.is_ok() {
-                            let pitch = mapped.RowPitch as usize;
-                            let src_ptr = mapped.pData as *const u8;
-                            for y in 0..ENC_H {
-                                std::ptr::copy_nonoverlapping(
-                                    src_ptr.add(y * pitch),
-                                    bgra_pool.as_mut_ptr().add(y * ENC_W * 4),
-                                    ENC_W * 4,
-                                );
-                            }
-                            ctx.Unmap(&stage_read, 0);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if mapped_ok {
-                        if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
-                        if flow_pool.len() != FLOW_H * FLOW_W * 4 { flow_pool.resize(FLOW_H * FLOW_W * 4, 0); }
-                        if mask_pool.len() != FLOW_H * FLOW_W { mask_pool.resize(FLOW_H * FLOW_W, 128); }
-                        let send_bgra = std::mem::take(&mut bgra_pool);
-                        let send_flow = std::mem::take(&mut flow_pool);
-                        let send_mask = std::mem::take(&mut mask_pool);
-                        if tx_in.send((real_frames, send_bgra, send_flow, send_mask)).is_ok() {
-                            in_flight = true;
-                        }
-                    }
-                }
-
-                // Upload fresh NPU flow/mask ONLY if it matches the latest frame (discard late/stale flows -> zero rollback!)
-                flow_fresh = false;
-                if let Some(res) = prev_npu {
-                    let recycle_flow = res.flow_i16;
-                    let recycle_mask = res.mask_u8;
-                    let is_on_time = res.frame_id + 1 >= real_frames;
-                    is_idle_static = res.is_static;
-                    if res.ready && is_on_time && !res.is_static {
-                        npu_ms_sum += res.npu_ms;
-                        npu_runs += 1;
-                        last_scene_cut = res.scene_cut;
-                        unsafe {
-                            let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
-                            ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
-                            let f_pitch = m_f.RowPitch as usize;
-                            for y in 0..FLOW_H {
-                                std::ptr::copy_nonoverlapping(
-                                    recycle_flow.as_ptr().add(y * FLOW_W * 4) as *const u8,
-                                    (m_f.pData as *mut u8).add(y * f_pitch),
-                                    FLOW_W * 8,
-                                );
-                            }
-                            ctx.Unmap(&tex_flow, 0);
-
-                            let mut m_m = D3D11_MAPPED_SUBRESOURCE::default();
-                            ctx.Map(&tex_mask, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_m)).unwrap();
-                            let m_pitch = m_m.RowPitch as usize;
-                            for y in 0..FLOW_H {
-                                std::ptr::copy_nonoverlapping(
-                                    recycle_mask.as_ptr().add(y * FLOW_W),
-                                    (m_m.pData as *mut u8).add(y * m_pitch),
-                                    FLOW_W,
-                                );
-                            }
-                            ctx.Unmap(&tex_mask, 0);
-
-                            // Pre-refine flow ONCE per real game frame using L2-cached 384x224 d0/d1 (<0.1ms GPU, zero DRAM contention!)
-                            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                            ctx.VSSetShader(&vs, None);
-                            ctx.PSSetShader(&ps_refine, None);
-                            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                            ctx.PSSetShaderResources(0, Some(&[
-                                Some(srv_d0.clone()), Some(srv_d1.clone()),
-                                Some(srv_flow.clone()), Some(srv_mask.clone()),
-                            ]));
-                            ctx.RSSetViewports(Some(&[vp_ref]));
-                            ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
-                            ctx.Draw(3, 0);
-                            ctx.OMSetRenderTargets(None, None);
-                        }
-                        has_uploaded_flow = true;
-                        flow_fresh = true;
-                    }
-                    flow_pool = recycle_flow;
-                    mask_pool = recycle_mask;
-                }
+                stage_id[sw] = real_frames;
+                stage_gen[sw] = capture_gen;
+                stage_t[sw] = now;
+                stage_pending[sw] = true;
             }
 
             if warmup_frames > 0 {
                 warmup_frames -= 1;
             }
-            stage_count = stage_count.saturating_add(1);
-            pair_start = Instant::now();
+        }
+
+        // Experiment A (pipeline_mode >= 1): poll NPU completion OUTSIDE `if acquired` on every loop tick!
+        // Baseline (pipeline_mode == 0): only poll inside `if acquired`.
+        if active && in_flight && (pipeline_mode >= 1 || acquired) {
+            if let Ok(mut res) = rx_out.try_recv() {
+                in_flight = false;
+                let recv_wait_ms = res.done_at.elapsed().as_secs_f64() * 1000.0;
+                std::mem::swap(&mut bgra_pool, &mut res.bgra_recycled);
+                let recycle_flow = res.flow_i16;
+                let recycle_mask = res.mask_u8;
+
+                if res.gen == capture_gen && res.ready {
+                    is_idle_static = res.is_static;
+                    let find_slot = |gid: u64, fid: u64| -> Option<usize> {
+                        (0..4).find(|&s| ring_gen[s] == gid && ring_id[s] == fid && fid > 0)
+                    };
+                    if res.is_static {
+                        if let Some(sb) = find_slot(res.gen, res.pair_b) {
+                            active_slot_a = sb;
+                            active_slot_b = sb;
+                            active_id_b = res.pair_b;
+                            active_t_a = ring_t[sb];
+                            active_t_b = ring_t[sb];
+                            pair_start = Instant::now();
+                        }
+                    } else if let (Some(sa), Some(sb)) = (find_slot(res.gen, res.pair_a), find_slot(res.gen, res.pair_b)) {
+                        if res.pair_b >= active_id_b {
+                            npu_ms_sum += res.npu_ms;
+                            npu_runs += 1;
+                            npu_win_sum += res.npu_ms;
+                            npu_win_cnt += 1;
+                            recv_wait_sum += recv_wait_ms;
+                            last_scene_cut = res.scene_cut;
+                            unsafe {
+                                let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
+                                ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
+                                let f_pitch = m_f.RowPitch as usize;
+                                for y in 0..FLOW_H {
+                                    std::ptr::copy_nonoverlapping(
+                                        recycle_flow.as_ptr().add(y * FLOW_W * 4) as *const u8,
+                                        (m_f.pData as *mut u8).add(y * f_pitch),
+                                        FLOW_W * 8,
+                                    );
+                                }
+                                ctx.Unmap(&tex_flow, 0);
+
+                                let mut m_m = D3D11_MAPPED_SUBRESOURCE::default();
+                                ctx.Map(&tex_mask, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_m)).unwrap();
+                                let m_pitch = m_m.RowPitch as usize;
+                                for y in 0..FLOW_H {
+                                    std::ptr::copy_nonoverlapping(
+                                        recycle_mask.as_ptr().add(y * FLOW_W),
+                                        (m_m.pData as *mut u8).add(y * m_pitch),
+                                        FLOW_W,
+                                    );
+                                }
+                                ctx.Unmap(&tex_mask, 0);
+
+                                // Pre-refine flow ONCE per pair using L2-cached 384x224 d_ring[sa]/d_ring[sb] (<0.1ms GPU!)
+                                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                                ctx.VSSetShader(&vs, None);
+                                ctx.PSSetShader(&ps_refine, None);
+                                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                                ctx.PSSetShaderResources(0, Some(&[
+                                    Some(srv_d_ring[sa].clone()), Some(srv_d_ring[sb].clone()),
+                                    Some(srv_flow.clone()), Some(srv_mask.clone()),
+                                ]));
+                                ctx.RSSetViewports(Some(&[vp_ref]));
+                                ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
+                                ctx.Draw(3, 0);
+                                ctx.OMSetRenderTargets(None, None);
+                            }
+                            active_slot_a = sa;
+                            active_slot_b = sb;
+                            active_id_b = res.pair_b;
+                            active_t_a = ring_t[sa];
+                            active_t_b = ring_t[sb];
+                            pair_start = Instant::now();
+                            has_uploaded_flow = true;
+                            flow_fresh = true;
+                        }
+                    }
+                }
+                flow_pool = recycle_flow;
+                mask_pool = recycle_mask;
+            }
+        }
+
+        // Experiment B (pipeline_mode == 2): poll pending staging slot OUTSIDE `if acquired`!
+        // Baseline / Experiment A (pipeline_mode <= 1): read previous staging slot inside `if acquired` only.
+        if active && !in_flight && (pipeline_mode == 2 || acquired) {
+            let pick_slot = if pipeline_mode == 2 {
+                // Pick the newest pending slot of current generation
+                match (stage_pending[0] && stage_gen[0] == capture_gen, stage_pending[1] && stage_gen[1] == capture_gen) {
+                    (true, true) => Some(if stage_id[0] >= stage_id[1] { 0 } else { 1 }),
+                    (true, false) => Some(0),
+                    (false, true) => Some(1),
+                    (false, false) => None,
+                }
+            } else {
+                // Previous staging slot (the one NOT just written on this acquire)
+                let prev_s = stage_wr;
+                if stage_pending[prev_s] && stage_gen[prev_s] == capture_gen { Some(prev_s) } else { None }
+            };
+            if let Some(sr) = pick_slot {
+                let mapped_ok = unsafe {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    let hr = ctx.Map(&stage_tex[sr], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
+                    if hr.is_ok() {
+                        let pitch = mapped.RowPitch as usize;
+                        let src_ptr = mapped.pData as *const u8;
+                        for y in 0..ENC_H {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(y * pitch),
+                                bgra_pool.as_mut_ptr().add(y * ENC_W * 4),
+                                ENC_W * 4,
+                            );
+                        }
+                        ctx.Unmap(&stage_tex[sr], 0);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if mapped_ok {
+                    stage_pending[sr] = false;
+                    stage_wait_sum += stage_t[sr].elapsed().as_secs_f64() * 1000.0;
+                    stage_wait_cnt += 1;
+                    if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
+                    if flow_pool.len() != FLOW_H * FLOW_W * 4 { flow_pool.resize(FLOW_H * FLOW_W * 4, 0); }
+                    if mask_pool.len() != FLOW_H * FLOW_W { mask_pool.resize(FLOW_H * FLOW_W, 128); }
+                    let send_bgra = std::mem::take(&mut bgra_pool);
+                    let send_flow = std::mem::take(&mut flow_pool);
+                    let send_mask = std::mem::take(&mut mask_pool);
+                    if tx_in.send((stage_gen[sr], stage_id[sr], send_bgra, send_flow, send_mask)).is_ok() {
+                        in_flight = true;
+                    }
+                }
+            }
         }
 
         // UNIFIED Fractional-Clock Pacing for ALL modes (2X / 3X / A72 / A90 / A120):
@@ -1767,14 +1861,24 @@ fn main() {
                 graph_ring.copy_within(1..64, 0);
                 graph_ring[63] = ft_ms;
 
-                // Exact fractional phase [0.0 .. 1.0] between t0 and t1!
-                let alpha = (now.duration_since(pair_start).as_secs_f64() / ema_dt_s).clamp(0.0, 1.0) as f32;
+                // Exact fractional phase [0.0 .. 1.0] using real pair duration (t_b - t_a)!
+                let real_pair_dt = active_t_b.saturating_duration_since(active_t_a).as_secs_f64();
+                let pair_dt = if real_pair_dt > 0.004 && real_pair_dt < 0.120 { real_pair_dt } else { ema_dt_s };
+                let alpha = (now.duration_since(pair_start).as_secs_f64() / pair_dt).clamp(0.0, 1.0) as f32;
                 let mode = if !active || is_idle_static || last_scene_cut || !flow_fresh || alpha >= 0.96 { 1 } else { 0 };
                 let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
                     | (if active { 2 } else { 0 })
                     | (if cas_sharp { 4 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });
+
+                if active {
+                    let age_a = now.duration_since(active_t_a).as_secs_f64() * 1000.0;
+                    let span = real_pair_dt * 1000.0;
+                    let scene_age = (age_a - (alpha as f64) * span).max(0.0);
+                    scene_age_sum += scene_age;
+                    scene_age_cnt += 1;
+                }
 
                 unsafe {
                     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1785,7 +1889,7 @@ fn main() {
                     ctx.PSSetShader(if mode == 1 { &ps_copy } else { &ps_warp }, None);
                     ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     ctx.PSSetShaderResources(0, Some(&[
-                        Some(srv0.clone()), Some(srv1.clone()),
+                        Some(srv_ring[active_slot_a].clone()), Some(srv_ring[active_slot_b].clone()),
                         Some(srv_flow_ref.clone()), Some(srv_mask_ref.clone()),
                     ]));
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1821,10 +1925,32 @@ fn main() {
                 if now.saturating_duration_since(next_adaptive_tick) > target_dt * 2 {
                     next_adaptive_tick = now + target_dt;
                 }
+
+                if lat_log_t.elapsed() >= Duration::from_secs(2) && scene_age_cnt > 0 {
+                    let pname = match pipeline_mode { 0 => "BASE", 1 => "EXP_A", _ => "EXP_AB" };
+                    let avg_age = scene_age_sum / scene_age_cnt as f64;
+                    let avg_npu_w = if npu_win_cnt > 0 { npu_win_sum / npu_win_cnt as f64 } else { 0.0 };
+                    let avg_recv_w = if npu_win_cnt > 0 { recv_wait_sum / npu_win_cnt as f64 } else { 0.0 };
+                    let avg_stage_w = if stage_wait_cnt > 0 { stage_wait_sum / stage_wait_cnt as f64 } else { 0.0 };
+                    eprintln!(
+                        "[LAT] pipe={pname} real={disp_real_fps} out={disp_out_fps} scene_age={avg_age:.1}ms npu={avg_npu_w:.2}ms recv_wait={avg_recv_w:.2}ms stage_wait={avg_stage_w:.2}ms"
+                    );
+                    lat_log_t = Instant::now();
+                    scene_age_sum = 0.0; scene_age_cnt = 0;
+                    npu_win_sum = 0.0; npu_win_cnt = 0;
+                    recv_wait_sum = 0.0;
+                    stage_wait_sum = 0.0; stage_wait_cnt = 0;
+                }
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
+                // In EXP_A / EXP_AB, wake at most every 2ms so we catch NPU/staging completion promptly!
+                let cap_sleep = if pipeline_mode >= 1 && (in_flight || (pipeline_mode == 2 && (stage_pending[0] || stage_pending[1]))) {
+                    rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(2))
+                } else {
+                    rem.saturating_sub(Duration::from_micros(300))
+                };
                 if rem > Duration::from_micros(600) {
-                    sleep_hr(rem - Duration::from_micros(300));
+                    sleep_hr(cap_sleep);
                 } else {
                     std::hint::spin_loop();
                 }
