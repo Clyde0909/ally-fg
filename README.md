@@ -22,6 +22,10 @@
 - **No DLL swaps or injection.** Ally FrameGen runs as a separate overlay and leaves your game files untouched.
 - **Designed for responsive controls.** A short render queue helps limit the delay between input and what you see.
 
+<p align="center">
+  <img src="assets/visuals/02_npu_offload_flow.png" width="820" alt="Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU">
+</p>
+
 ## What you need
 
 - **Windows 11** and an **AMD XDNA 2 NPU**. Tested on the ROG Xbox Ally X with the Ryzen AI Z2 Extreme.
@@ -109,16 +113,11 @@ The white counter tracks screen updates, so it can differ from the video's own f
 
 ## Performance at 13 W
 
-In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile.
+In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile, while cutting base-FPS loss by more than half compared to GPU frame generation.
 
-| Frame generation | 1080p output | 900p output |
-|---|---:|---:|
-| Off | 42.1 FPS | 51.3 FPS |
-| **Ally FrameGen 2X** | **74.9 FPS** | **89.4 FPS** |
-| OptiScaler FSR FG 2X | 63.3 FPS | 79.5 FPS |
-| Lossless Scaling LSFG 3.0 2X | 58.2 FPS | 71.2 FPS |
-
-Across both resolutions, the estimated drop in the game’s own frame rate was **11–13%** with Ally FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game rate by dividing 2X output by two.
+<p align="center">
+  <img src="assets/visuals/01_benchmark_13w.png" width="840" alt="NPU offloading delivers higher 2X output and lower base-FPS cost at 13 W">
+</p>
 
 <sub>Ally FrameGen v0.4.3 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
 

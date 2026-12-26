@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 960px; height: 430px;
+    background: #FFFFFF;
+    color: #111111;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  .wrap { padding: 26px 36px 20px 36px; }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 20px;
+  }
+  h1 {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: #111111;
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 11.5px;
+    color: #575B5F;
+    white-space: nowrap;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 11px; height: 11px; background: #0A7C66; display: inline-block; }
+  .tick { width: 2px; height: 12px; background: #111111; display: inline-block; }
+  svg { display: block; width: 888px; height: 348px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>NPU offloading delivers higher 2X output and lower base-FPS cost at 13 W</h1>
+    <div class="legend">
+      <span class="leg-item"><span class="swatch"></span>Ally FrameGen</span>
+      <span class="leg-item"><span class="tick"></span>1% low</span>
+    </div>
+  </div>
+  <svg viewBox="0 0 888 348" xmlns="http://www.w3.org/2000/svg">
+    <!-- Left panel: x=170..430 (260px = 100 FPS -> 2.6px/FPS), labels at x=438..515 -->
+    <!-- Right panel: x=540..800 (260px = 100 FPS -> 2.6px/FPS), labels at x=808..888 -->
+    <text x="170" y="18" font-size="13.5" font-weight="600" fill="#111111">1920 × 1080 (13 W Silent)</text>
+    <text x="540" y="18" font-size="13.5" font-weight="600" fill="#111111">1600 × 900 (13 W Silent)</text>
+
+    <!-- Uniform X gridlines (0, 25, 50, 75, 100 FPS) -->
+    <g stroke="#EBEEF2" stroke-width="1">
+      <line x1="170" y1="32" x2="170" y2="290"/>
+      <line x1="235" y1="32" x2="235" y2="290"/>
+      <line x1="300" y1="32" x2="300" y2="290"/>
+      <line x1="365" y1="32" x2="365" y2="290"/>
+      <line x1="430" y1="32" x2="430" y2="290"/>
+
+      <line x1="540" y1="32" x2="540" y2="290"/>
+      <line x1="605" y1="32" x2="605" y2="290"/>
+      <line x1="670" y1="32" x2="670" y2="290"/>
+      <line x1="735" y1="32" x2="735" y2="290"/>
+      <line x1="800" y1="32" x2="800" y2="290"/>
+    </g>
+
+    <line x1="170" y1="32" x2="170" y2="290" stroke="#D8DCE0" stroke-width="1.2"/>
+    <line x1="540" y1="32" x2="540" y2="290" stroke="#D8DCE0" stroke-width="1.2"/>
+
+    <!-- Row 1: Ally FrameGen 2X -->
+    <text x="158" y="69" text-anchor="end" font-size="13.5" font-weight="600" fill="#111111">Ally FrameGen 2X</text>
+    <text x="158" y="85" text-anchor="end" font-size="11.5" fill="#0A7C66">XDNA 2 NPU</text>
+    <!-- 1080p: 74.9 -> 194.7px, 1% low 61.1 -> 158.9px -->
+    <rect x="170" y="51" width="194.7" height="28" fill="#0A7C66"/>
+    <line x1="328.9" y1="48" x2="328.9" y2="82" stroke="#111111" stroke-width="2"/>
+    <text x="372" y="64" font-size="13" font-weight="600" fill="#111111">74.9 FPS</text>
+    <text x="372" y="79" font-size="11.5" fill="#0A7C66">−11.1% base</text>
+    <!-- 900p: 89.4 -> 232.4px, 1% low 71.7 -> 186.4px -->
+    <rect x="540" y="51" width="232.4" height="28" fill="#0A7C66"/>
+    <line x1="726.4" y1="48" x2="726.4" y2="82" stroke="#111111" stroke-width="2"/>
+    <text x="780" y="64" font-size="13" font-weight="600" fill="#111111">89.4 FPS</text>
+    <text x="780" y="79" font-size="11.5" fill="#0A7C66">−12.9% base</text>
+
+    <!-- Row 2: OptiScaler FSR FG 2X -->
+    <text x="158" y="135" text-anchor="end" font-size="13" font-weight="500" fill="#111111">OptiScaler FSR FG 2X</text>
+    <text x="158" y="151" text-anchor="end" font-size="11.5" fill="#575B5F">In-engine GPU</text>
+    <!-- 1080p: 63.3 -> 164.6px, 1% low 55.5 -> 144.3px -->
+    <rect x="170" y="117" width="164.6" height="28" fill="#AEB5BC"/>
+    <line x1="314.3" y1="114" x2="314.3" y2="148" stroke="#111111" stroke-width="2"/>
+    <text x="342" y="130" font-size="13" font-weight="500" fill="#111111">63.3 FPS</text>
+    <text x="342" y="145" font-size="11.5" fill="#575B5F">−24.9% base</text>
+    <!-- 900p: 79.5 -> 206.7px, 1% low 68.8 -> 178.9px -->
+    <rect x="540" y="117" width="206.7" height="28" fill="#AEB5BC"/>
+    <line x1="718.9" y1="114" x2="718.9" y2="148" stroke="#111111" stroke-width="2"/>
+    <text x="754" y="130" font-size="13" font-weight="500" fill="#111111">79.5 FPS</text>
+    <text x="754" y="145" font-size="11.5" fill="#575B5F">−22.5% base</text>
+
+    <!-- Row 3: Lossless Scaling 2X -->
+    <text x="158" y="201" text-anchor="end" font-size="13" font-weight="500" fill="#111111">Lossless Scaling 2X</text>
+    <text x="158" y="217" text-anchor="end" font-size="11.5" fill="#575B5F">External GPU</text>
+    <!-- 1080p: 58.2 -> 151.3px, 1% low 47.3 -> 123.0px -->
+    <rect x="170" y="183" width="151.3" height="28" fill="#AEB5BC"/>
+    <line x1="293.0" y1="180" x2="293.0" y2="214" stroke="#111111" stroke-width="2"/>
+    <text x="329" y="196" font-size="13" font-weight="500" fill="#111111">58.2 FPS</text>
+    <text x="329" y="211" font-size="11.5" fill="#575B5F">−30.9% base</text>
+    <!-- 900p: 71.2 -> 185.1px, 1% low 50.0 -> 130.0px -->
+    <rect x="540" y="183" width="185.1" height="28" fill="#AEB5BC"/>
+    <line x1="670.0" y1="180" x2="670.0" y2="214" stroke="#111111" stroke-width="2"/>
+    <text x="733" y="196" font-size="13" font-weight="500" fill="#111111">71.2 FPS</text>
+    <text x="733" y="211" font-size="11.5" fill="#575B5F">−30.6% base</text>
+
+    <!-- Quiet separator above baseline -->
+    <line x1="170" y1="234" x2="430" y2="234" stroke="#E5E8EC" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="540" y1="234" x2="800" y2="234" stroke="#E5E8EC" stroke-width="1" stroke-dasharray="3,3"/>
+
+    <!-- Row 4: Native baseline -->
+    <text x="158" y="264" text-anchor="end" font-size="13" font-weight="500" fill="#575B5F">Frame generation off</text>
+    <text x="158" y="279" text-anchor="end" font-size="11.5" fill="#8C9298">Native baseline</text>
+    <!-- 1080p: 42.1 -> 109.5px, 1% low 34.5 -> 89.7px -->
+    <rect x="170" y="248" width="109.5" height="26" fill="#D8DCE0"/>
+    <line x1="259.7" y1="245" x2="259.7" y2="277" stroke="#575B5F" stroke-width="1.8"/>
+    <text x="287" y="266" font-size="13" font-weight="500" fill="#575B5F">42.1 FPS</text>
+    <!-- 900p: 51.3 -> 133.4px, 1% low 39.6 -> 103.0px -->
+    <rect x="540" y="248" width="133.4" height="26" fill="#D8DCE0"/>
+    <line x1="643.0" y1="245" x2="643.0" y2="277" stroke="#575B5F" stroke-width="1.8"/>
+    <text x="681" y="266" font-size="13" font-weight="500" fill="#575B5F">51.3 FPS</text>
+
+    <!-- X axis ticks -->
+    <g font-size="11" fill="#575B5F" text-anchor="middle">
+      <text x="170" y="310">0</text>
+      <text x="235" y="310">25</text>
+      <text x="300" y="310">50</text>
+      <text x="365" y="310">75</text>
+      <text x="430" y="310">100 FPS</text>
+
+      <text x="540" y="310">0</text>
+      <text x="605" y="310">25</text>
+      <text x="670" y="310">50</text>
+      <text x="735" y="310">75</text>
+      <text x="800" y="310">100 FPS</text>
+    </g>
+
+    <text x="170" y="338" font-size="11.5" fill="#575B5F">Base FPS cost estimated as (2X output / 2) vs native baseline. Death Stranding Director’s Cut, FSR 3.1 Quality, 120 Hz VRR.</text>
+  </svg>
+</div>
+</body>
+</html>
