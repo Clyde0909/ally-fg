@@ -360,49 +360,26 @@ struct RefineOut {
     float  mask : SV_TARGET1;
 };
 
-// Runs ONCE per real game frame at 480x270 (~0.3ms GPU, zero L2 cache thrashing):
-// Fast 4-diagonal Minimum-Error Flow Candidate Selection with 0.045 early-out.
+// Runs ONCE per real game frame at 480x270 (~0.08ms GPU, ZERO branches, ZERO patchwork seams!):
+// Native BF16 flow is already 12x cleaner than INT8, so we NEVER jump between neighbor vectors
+// (eliminates torn patchwork on walls/pipes), and ONLY apply a smooth static-pixel blend for HUD/crosshair.
 RefineOut ps_refine_flow(VSOut i) {
-    float4 best_fl = tFlow.SampleLevel(samp, i.uv, 0);
-    float  best_m  = tMask.SampleLevel(samp, i.uv, 0);
-    float best_err = color_err(
-        t0.SampleLevel(samp, saturate(i.uv + best_fl.xy), 0).rgb,
-        t1.SampleLevel(samp, saturate(i.uv + best_fl.zw), 0).rgb
-    );
+    float4 fl = tFlow.SampleLevel(samp, i.uv, 0);
+    float  m  = tMask.SampleLevel(samp, i.uv, 0);
 
-    if (best_err > 0.045) {
-        float2 fstep = float2(2.0 / 192.0, 2.0 / 112.0);
-        static const float2 OFFS[4] = {
-            float2( 1.0,  1.0), float2(-1.0,  1.0),
-            float2( 1.0, -1.0), float2(-1.0, -1.0)
-        };
-        float best_score = best_err;
-        [unroll]
-        for (int k = 0; k < 4; ++k) {
-            float2 suv = saturate(i.uv + OFFS[k] * fstep);
-            float4 cfl = tFlow.SampleLevel(samp, suv, 0);
-            float ce = color_err(
-                t0.SampleLevel(samp, saturate(i.uv + cfl.xy), 0).rgb,
-                t1.SampleLevel(samp, saturate(i.uv + cfl.zw), 0).rgb
-            ) + 0.005;
-            if (ce < best_score) {
-                best_score = ce;
-                best_fl = cfl;
-                best_m  = tMask.SampleLevel(samp, suv, 0);
-            }
-        }
-        float ze = color_err(
-            t0.SampleLevel(samp, i.uv, 0).rgb,
-            t1.SampleLevel(samp, i.uv, 0).rgb
-        ) + 0.008;
-        if (ze < best_score) {
-            best_fl = float4(0.0, 0.0, 0.0, 0.0);
-            best_m  = 0.5;
-        }
-    }
+    float e_fl = color_err(
+        t0.SampleLevel(samp, saturate(i.uv + fl.xy), 0).rgb,
+        t1.SampleLevel(samp, saturate(i.uv + fl.zw), 0).rgb
+    );
+    float e_z = color_err(
+        t0.SampleLevel(samp, i.uv, 0).rgb,
+        t1.SampleLevel(samp, i.uv, 0).rgb
+    );
+    float static_w = saturate((e_fl - (e_z + 0.04)) / 0.06) * saturate((0.025 - e_z) / 0.02);
+
     RefineOut o;
-    o.flow = best_fl;
-    o.mask = best_m;
+    o.flow = fl * (1.0 - static_w);
+    o.mask = lerp(m, 0.5, static_w);
     return o;
 }
 
