@@ -902,6 +902,7 @@ fn main() {
     let mut ready_file = String::new();
     let mut pipeline_mode: u8 = 2; // 0=baseline, 1=exp_a (async NPU recv), 2=exp_ab (early staging + async NPU recv)
     let mut use_two_slots: bool = true;
+    let mut mode_override: Option<i32> = None;
 
     let mut use_b1_init: bool = false;
     load_cfg(&mut mode_idx, &mut cas_sharp, &mut show_graph, &mut show_fps, &mut use_b1_init);
@@ -926,6 +927,12 @@ fn main() {
             }
             "--slots" if i + 1 < args.len() => {
                 use_two_slots = args[i + 1].as_str() != "1";
+                i += 1;
+            }
+            "--mode" if i + 1 < args.len() => {
+                let m = args[i + 1].parse::<i32>().unwrap_or(mode_idx).clamp(0, 4);
+                mode_idx = m;
+                mode_override = Some(m);
                 i += 1;
             }
             "--start-hidden" => { start_hidden = true; }
@@ -1215,6 +1222,7 @@ fn main() {
     let mut lag_d_s: f64 = 0.040;
     let mut has_uploaded_flow: bool = false;
     let mut is_idle_static: bool = false;
+    let mut static_since: Option<Instant> = None;
 
     let mut lat_log_t = Instant::now();
     let mut scene_age_sum: f64 = 0.0;
@@ -1390,7 +1398,9 @@ fn main() {
             if let Some(exe) = get_foreground_game_exe() {
                 if current_game_exe.as_deref() != Some(exe.as_str()) {
                     if let Some(&prof) = profiles.get(&exe) {
-                        mode_idx = prof.mode_idx;
+                        if mode_override.is_none() {
+                            mode_idx = prof.mode_idx;
+                        }
                         cas_sharp = prof.cas_sharp;
                         show_graph = prof.show_graph;
                         show_fps = prof.show_fps;
@@ -1807,14 +1817,21 @@ fn main() {
 
                 if res.gen == capture_gen && res.ready {
                     is_idle_static = res.is_static;
+                    if res.is_static {
+                        static_since.get_or_insert_with(Instant::now);
+                    } else {
+                        static_since = None;
+                    }
                     let find_slot = |gid: u64, fid: u64| -> Option<usize> {
                         (0..4).find(|&s| ring_gen[s] == gid && ring_id[s] == fid && fid > 0)
                     };
                     if res.is_static {
                         if let Some(sb) = find_slot(res.gen, res.pair_b) {
-                            fallback_slot = sb;
-                            fallback_qpc = ring_qpc_s[sb];
-                            active_id_b = res.pair_b;
+                            if ring_qpc_s[sb] >= fallback_qpc {
+                                fallback_slot = sb;
+                                fallback_qpc = ring_qpc_s[sb];
+                            }
+                            active_id_b = active_id_b.max(res.pair_b);
                         }
                     } else if let (Some(sa), Some(sb)) = (find_slot(res.gen, res.pair_a), find_slot(res.gen, res.pair_b)) {
                         if res.pair_b >= active_id_b {
@@ -1964,8 +1981,16 @@ fn main() {
         // Decoupled smooth clock absorbs uneven UE5 frametimes (zero 1.9ms/30ms sawtooth spikes, zero 30/60 runaway!).
         if warmup_frames == 0 && (has_uploaded_flow || !active || real_frames > 0) {
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
+            let static_throttle = active
+                && is_idle_static
+                && !menu_open
+                && static_since.map(|t| t.elapsed() >= Duration::from_millis(600)).unwrap_or(false);
             let target_fps: f64 = if !active {
                 base_fps.clamp(24.0, 60.0)
+            } else if static_throttle {
+                // Confirmed static screen (>0.6s, pause/map/inventory): throttle repeated Presents to 30Hz (saves ~70% GPU idle draw)
+                // while keeping DXGI capture + XInput polling responsive (<=4ms wakeup)!
+                30.0
             } else {
                 match mode_idx {
                     0 => (base_fps * 2.0).clamp(24.0, 120.0),
@@ -2055,14 +2080,14 @@ fn main() {
                         1 => fs.qpc_b,
                         _ => fs.qpc_a + (a as f64) * span,
                     };
-                    // Strict intra-generation monotonic P guard (prevents R1 -> R0 rollback after >200ms pause!)
+                    // Strict intra-generation monotonic P guard (honest P == chosen texture QPC!)
                     if has_prev_p && p < prev_p_s - 0.0005 {
                         if fs.qpc_b >= prev_p_s - 0.0005 {
                             m = 1;
                             p = fs.qpc_b;
                             (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
                         } else {
-                            (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc.max(prev_p_s))
+                            (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
                         }
                     } else {
                         (fs.slot_a, fs.slot_b, fi, a, m, p)
@@ -2170,6 +2195,9 @@ fn main() {
                 let waiting_stage = pipeline_mode == 2 && (stage_pending[0] || stage_pending[1]) && !in_flight;
                 let cap_sleep = if waiting_stage {
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(2))
+                } else if static_throttle {
+                    // Keep DXGI capture & gamepad responsive (<=4ms) even while Present is throttled to 30Hz!
+                    rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(4))
                 } else {
                     rem.saturating_sub(Duration::from_micros(300))
                 };
