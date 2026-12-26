@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SDil/ally-fg/releases/latest"><img src="assets/download.svg" width="300" alt="Download for Windows x64 from the latest GitHub release"></a>
+  <a href="https://github.com/sdil87/ally-fg/releases/latest"><img src="assets/download.svg" width="300" alt="Download for Windows x64 from the latest GitHub release"></a>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ To keep GPU overhead low, the app runs motion estimation on your AMD chip’s AI
 
 Ally FrameGen is portable. No installer is needed.
 
-1. Download the Windows x64 package from [Releases](https://github.com/SDil/ally-fg/releases). If the app and runtime ZIP are listed separately, download both from the same release.
+1. Download the Windows x64 package from [Releases](https://github.com/sdil87/ally-fg/releases). If the app and runtime ZIP are listed separately, download both from the same release.
 2. Extract the ZIP into its own folder, such as `Documents\Ally FrameGen`. Make sure `ally_fg.exe` is next to `onnxruntime.dll` and the `.onnx` files.
 3. Open your game. Double-click `ally_fg.exe`, then switch back to the game.
 
@@ -52,7 +52,7 @@ In a game, try a slow camera turn. At **40 captured FPS**, the default **2X** mo
 ## Uninstall
 
 1. If you enabled **BOOT**, turn it off in the app menu. You can also right-click the tray icon and uncheck **Start at Windows Boot**.
-2. Right-click the tray icon and choose **Quit NPU-FG**, or press **Ctrl + Alt + Q**.
+2. Right-click the tray icon and choose **Quit Ally FrameGen**, or press **Ctrl + Alt + Q**.
 3. To keep your settings, copy `ally_fg.cfg` and `ally_fg_profiles.ini` somewhere else.
 4. Delete the folder you created during installation.
 

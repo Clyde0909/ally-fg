@@ -485,7 +485,7 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         }
     }
 
-    // Crisp 2px vertical divider line in Split-Screen Comparison Mode (Left=NPU FG, Right=RAW)
+    // Crisp 2px vertical divider line in Split-Screen Comparison Mode (Left=Ally FrameGen, Right=RAW)
     if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
@@ -701,7 +701,7 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> Vec<u8> {
 fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap();
-        let cls = w!("NPU_FG_DX11_CLS");
+        let cls = w!("Ally_FG_DX11_CLS");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst.into(),
@@ -713,7 +713,7 @@ fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             cls,
-            w!("NPU_FrameGen_XDNA2"),
+            w!("Ally FrameGen (XDNA 2)"),
             WS_POPUP | WS_VISIBLE,
             0, 0, w, h,
             None, None, hinst, None,
@@ -1096,7 +1096,7 @@ fn main() {
     let has_b1_model = match rx_init.recv() {
         Ok(Ok(has_b1)) => has_b1,
         Ok(Err(err)) => {
-            eprintln!("[NPU-FG] Startup error: {err}");
+            eprintln!("[Ally FrameGen] Startup error: {err}");
             show_msg_box(
                 "Ally FrameGen — Startup Error",
                 &format!(
@@ -1107,7 +1107,7 @@ fn main() {
             return;
         }
         Err(err) => {
-            eprintln!("[NPU-FG] NPU worker channel closed: {err}");
+            eprintln!("[Ally FrameGen] NPU worker channel closed: {err}");
             show_msg_box("Ally FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
             return;
         }
@@ -1477,9 +1477,9 @@ fn main() {
             }
         }
     }
-    eprintln!("[NPU-FG] Registered {hk_ok}/{} Win32 hotkeys (Alt+PgUp=toggle, Alt+PgDn=menu, no WH_KEYBOARD_LL)", hotkeys.len());
+    eprintln!("[Ally FrameGen] Registered {hk_ok}/{} Win32 hotkeys (Alt+PgUp=toggle, Alt+PgDn=menu, no WH_KEYBOARD_LL)", hotkeys.len());
 
-    eprintln!("[NPU-FG] v{} LIVE (mode={mode_idx}, hidden={start_hidden}, has_b1={has_b1_model}, Alt+PgUp=toggle, Alt+PgDn=menu) for {duration_s}s at {width}x{height}!", env!("CARGO_PKG_VERSION"));
+    eprintln!("[Ally FrameGen] v{} LIVE (mode={mode_idx}, hidden={start_hidden}, has_b1={has_b1_model}, Alt+PgUp=toggle, Alt+PgDn=menu) for {duration_s}s at {width}x{height}!", env!("CARGO_PKG_VERSION"));
     let mut npu_err_streak: u32 = 0;
 
     let mut should_quit = false;
@@ -1501,11 +1501,11 @@ fn main() {
                         show_fps = prof.show_fps;
                         USE_BLOCK1.store(prof.use_b1 && has_b1_model, Ordering::Relaxed);
                         eprintln!(
-                            "[NPU-FG] Loaded profile [{exe}]: mode={mode_idx} b1={} graph={show_graph} fps={show_fps}",
+                            "[Ally FrameGen] Loaded profile [{exe}]: mode={mode_idx} b1={} graph={show_graph} fps={show_fps}",
                             prof.use_b1 && has_b1_model
                         );
                     } else {
-                        eprintln!("[NPU-FG] Active game [{exe}] (using global defaults)");
+                        eprintln!("[Ally FrameGen] Active game [{exe}] (using global defaults)");
                     }
                     current_game_exe = Some(exe);
                 }
@@ -1639,16 +1639,16 @@ fn main() {
                                 window_shown = false;
                                 unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                             }
-                            eprintln!("[NPU-FG] Toggled active=false (instant)");
+                            eprintln!("[Ally FrameGen] Toggled active=false (instant)");
                         } else {
                             ramp_dir = -1;
-                            eprintln!("[NPU-FG] Ramping FG OFF smoothly (A->EX->Off)...");
+                            eprintln!("[Ally FrameGen] Ramping FG OFF smoothly (A->EX->Off)...");
                         }
                     } else if active && ramp_dir < 0 {
                         // Cancel ramp-out and ramp back in smoothly
                         pulse_rumble(&mut rumble_until, 26000);
                         ramp_dir = 1;
-                        eprintln!("[NPU-FG] Reversed ramp -> ON");
+                        eprintln!("[Ally FrameGen] Reversed ramp -> ON");
                     } else {
                         // Turning FG ON: start at lag_ramp=0.0 (EX, zero backward jump!) and ramp smoothly to 1.0 over 0.9s
                         active = true;
@@ -1672,7 +1672,7 @@ fn main() {
                                 }
                             }
                         }
-                        eprintln!("[NPU-FG] Toggled active=true (smooth EX->Interp ramp)");
+                        eprintln!("[Ally FrameGen] Toggled active=true (smooth EX->Interp ramp)");
                     }
                 }
             }
@@ -1680,20 +1680,20 @@ fn main() {
                 mode_idx = 0;
                 pulse_rumble(&mut rumble_until, 18000);
                 persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
-                eprintln!("[NPU-FG] Mode=2X");
+                eprintln!("[Ally FrameGen] Mode=2X");
             }
             3 => {
                 mode_idx = 1;
                 pulse_rumble(&mut rumble_until, 24000);
                 persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
-                eprintln!("[NPU-FG] Mode=3X");
+                eprintln!("[Ally FrameGen] Mode=3X");
             }
-            4 => { eprintln!("[NPU-FG] Exiting on Ctrl+Alt+Q."); should_quit = true; }
-            5 => { split_mode = !split_mode; pulse_rumble(&mut rumble_until, 20000); eprintln!("[NPU-FG] Split={split_mode}"); }
+            4 => { eprintln!("[Ally FrameGen] Exiting on Ctrl+Alt+Q."); should_quit = true; }
+            5 => { split_mode = !split_mode; pulse_rumble(&mut rumble_until, 20000); eprintln!("[Ally FrameGen] Split={split_mode}"); }
             7 => {
                 autostart_on = set_autostart(!autostart_on);
                 AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
-                eprintln!("[NPU-FG] Autostart={autostart_on}");
+                eprintln!("[Ally FrameGen] Autostart={autostart_on}");
             }
             6 => {
                 if last_toggle_t.elapsed() > Duration::from_millis(250) {
@@ -1715,7 +1715,7 @@ fn main() {
                         window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                     }
-                    eprintln!("[NPU-FG] Menu open={menu_open}");
+                    eprintln!("[Ally FrameGen] Menu open={menu_open}");
                 }
             }
             _ => {}
@@ -1932,7 +1932,7 @@ fn main() {
 
                 if let Some(err) = res.error {
                     npu_err_streak += 1;
-                    eprintln!("[NPU-FG] Inference error ({npu_err_streak}/5): {err}");
+                    eprintln!("[Ally FrameGen] Inference error ({npu_err_streak}/5): {err}");
                     if npu_err_streak >= 5 {
                         active = false;
                         ramp_dir = 0;
@@ -2162,10 +2162,10 @@ fn main() {
                         if !menu_open {
                             window_shown = false;
                             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-                            eprintln!("[NPU-FG] Smooth ramp-out complete (active=false)");
+                            eprintln!("[Ally FrameGen] Smooth ramp-out complete (active=false)");
                             continue;
                         }
-                        eprintln!("[NPU-FG] Smooth ramp-out complete (active=false, menu open)");
+                        eprintln!("[Ally FrameGen] Smooth ramp-out complete (active=false, menu open)");
                     }
                 }
 

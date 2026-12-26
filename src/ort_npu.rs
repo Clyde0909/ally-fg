@@ -179,7 +179,7 @@ impl NpuFlowEngine {
             // 1. CreateEnv (WARNING level = 2)
             let create_env: unsafe extern "system" fn(i32, *const c_char, *mut OrtEnvPtr) -> OrtStatusPtr =
                 std::mem::transmute(*api.add(IDX_CREATE_ENV));
-            let log_id = CString::new("npu_fg").unwrap();
+            let log_id = CString::new("ally_fg").unwrap();
             let st = create_env(2, log_id.as_ptr(), &mut engine.env);
             Self::check_api(api, st, "CreateEnv")?;
 
