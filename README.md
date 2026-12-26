@@ -119,6 +119,8 @@ In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen 
 
 ## How it works
 
+Traditional frame generators run optical flow on the same iGPU that renders the game. At 13 W on a handheld, that contention costs 23% to 31% of your base frame rate. Ally FrameGen moves neural motion estimation onto the dedicated **AMD XDNA 2 NPU** (`RIFE v4.25 bfloat16`, ~4.8 ms) so it runs in parallel with the game, leaving the Radeon 890M to handle capture, lightweight FP16 warping, and 1:1 crosshair protection.
+
 <p align="center">
   <img src="assets/visuals/02_npu_offload_flow.png" width="820" alt="Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU">
 </p>
