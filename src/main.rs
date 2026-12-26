@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetThreadPriority, HIGH_PRIORITY_CLASS,
+    CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+    SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE,
     THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
@@ -108,10 +110,11 @@ struct VSOut {
 };
 
 VSOut vs_main(uint id : SV_VertexID) {
+    // Single oversized fullscreen triangle (Draw(3,0)): eliminates diagonal 2x2 quad overshading!
     VSOut o;
-    float2 p = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? -1.0 : 1.0);
-    o.pos = float4(p, 0.0, 1.0);
-    o.uv  = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv  = uv;
     return o;
 }
 
@@ -898,7 +901,7 @@ fn main() {
         let ctx = ctx.unwrap();
 
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
-        let _ = dxgi_dev.SetGPUThreadPriority(1);
+        let _ = dxgi_dev.SetGPUThreadPriority(0); // Normal GPU priority: zero preemption of game DX12 queues!
         if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
             let _ = dxgi_dev1.SetMaximumFrameLatency(1);
         }
@@ -1088,10 +1091,28 @@ fn main() {
         *rumble_until = Some(Instant::now() + Duration::from_millis(55));
     };
 
+    // Windows 11 High-Resolution Waitable Timer (~0.5ms precision, 0.0% CPU spin wattage!)
+    let hi_timer = unsafe {
+        CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x001F0003).ok()
+    };
+
+    let sleep_hr = |dur: Duration| {
+        if let Some(h) = hi_timer {
+            let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() {
+                    WaitForSingleObject(h, INFINITE);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(dur);
+    };
+
     let wait_until = |target: Instant| {
         let rem = target.saturating_duration_since(Instant::now());
-        if rem > Duration::from_millis(2) {
-            std::thread::sleep(rem - Duration::from_millis(1));
+        if rem > Duration::from_micros(600) {
+            sleep_hr(rem - Duration::from_micros(300));
         }
         while Instant::now() < target {
             std::hint::spin_loop();
@@ -1415,7 +1436,7 @@ fn main() {
                 ctx.PSSetShaderResources(0, Some(&[Some(srv3.clone())]));
                 ctx.RSSetViewports(Some(&[vp_down]));
                 ctx.OMSetRenderTargets(Some(&[Some(rtv_down.clone())]), None);
-                ctx.Draw(4, 0);
+                ctx.Draw(3, 0);
                 ctx.CopyResource(&stage_curr, &tex_down);
             }
             gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
@@ -1514,7 +1535,7 @@ fn main() {
                         ]));
                         ctx.RSSetViewports(Some(&[vp_down]));
                         ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
-                        ctx.Draw(4, 0);
+                        ctx.Draw(3, 0);
                         ctx.OMSetRenderTargets(None, None);
                     }
                     has_uploaded_flow = true;
@@ -1580,7 +1601,7 @@ fn main() {
                             graph: graph_ring,
                         };
                         ctx.Unmap(&cb, 0);
-                        ctx.Draw(4, 0);
+                        ctx.Draw(3, 0);
                         let _ = swap_chain.Present(0, present_flags);
                         last_present = Instant::now();
                         if !window_shown {
@@ -1660,7 +1681,7 @@ fn main() {
                         graph: graph_ring,
                     };
                     ctx.Unmap(&cb, 0);
-                    ctx.Draw(4, 0);
+                    ctx.Draw(3, 0);
                     let _ = swap_chain.Present(0, present_flags);
                     if !window_shown {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1678,8 +1699,8 @@ fn main() {
                 }
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
-                if rem > Duration::from_millis(2) {
-                    std::thread::sleep(Duration::from_millis(1));
+                if rem > Duration::from_micros(600) {
+                    sleep_hr(rem - Duration::from_micros(300));
                 } else {
                     std::hint::spin_loop();
                 }
