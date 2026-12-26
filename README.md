@@ -37,7 +37,7 @@ On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryze
 - **Universal 1:1 Thin HUD & Crosshair Lock:** High-frequency contrast detection (`t` vs L2-cached `384×224` `td`) + ghost-copy suppression in `ps_warp` keeps 1–2 px crosshairs and thin HUD elements pixel-locked with zero per-game coordinates.
 - **Seamless Toggle Transitions:** Brief internal extrapolation bridge ramps lag smoothly on enable (`0.90 s`) and disable (`0.45 s`), eliminating backward/forward jumps when toggling FG mid-motion.
 - **Zero-Injection Universal Overlay:** Works on any **Borderless / Windowed** game via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `Hardware: Independent Flip`). Standard Win32 `RegisterHotKey` (no `WH_KEYBOARD_LL` global keyboard hook).
-- **Unified Decoupled Fractional Clock:** Smooth jitter-absorbing pacing for all 5 modes — **`2X` / `3X` / `A72` / `A90` / `A120`** — powered by Windows 11 High-Resolution Waitable Timers (0% CPU spin).
+- **Unified Decoupled Fractional Clock:** Smooth jitter-absorbing pacing for all 6 modes — **`2X` / `3X` / `4X` / `A72` / `A90` / `A120`** — powered by Windows 11 High-Resolution Waitable Timers (0% CPU spin).
 - **True 0% Idle + 30 Hz Static Screen Throttle:** Releases DXGI Desktop Duplication when FG is OFF, and drops repeated `Present` calls to 30 Hz after 0.6 s of confirmed static screen (pause/menus/desktop) while keeping capture & XInput wakeup `<= 4 ms`.
 - **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically detects the active game `.exe` and loads/saves its preferred `MODE / FLOW / SHARP / GRAPH / FPS` settings.
 - **In-Game Overlay & Polish:**
