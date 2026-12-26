@@ -114,10 +114,8 @@ On the **ROG Xbox Ally X** in 13 W Silent mode, Ally FrameGen 2X raised the disp
 Across both resolutions, the game’s own frame rate dropped by an estimated **11–13%** with Ally FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game’s frame rate by dividing the 2X output by two.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/visuals/01_benchmark_13w-dark.png">
-    <img src="assets/visuals/01_benchmark_13w.png" width="840" alt="2X output at 1080p and 900p, respectively. Ally FrameGen reached 74.9 and 89.4 FPS, OptiScaler reached 63.3 and 79.5 FPS, and Lossless Scaling reached 58.2 and 71.2 FPS.">
-  </picture>
+  <a href="assets/visuals/01_benchmark_13w.png#gh-light-mode-only"><img src="assets/visuals/01_benchmark_13w.png" width="840" alt="2X output at 1080p and 900p, respectively. Ally FrameGen reached 74.9 and 89.4 FPS, OptiScaler reached 63.3 and 79.5 FPS, and Lossless Scaling reached 58.2 and 71.2 FPS."></a>
+  <a href="assets/visuals/01_benchmark_13w-dark.png#gh-dark-mode-only"><img src="assets/visuals/01_benchmark_13w-dark.png" width="840" alt="2X output at 1080p and 900p, respectively. Ally FrameGen reached 74.9 and 89.4 FPS, OptiScaler reached 63.3 and 79.5 FPS, and Lossless Scaling reached 58.2 and 71.2 FPS."></a>
 </p>
 
 <sub>Ally FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
@@ -129,10 +127,8 @@ When the GPU handles both the game and frame generation, it has less time to ren
 Ally FrameGen uses the **AMD XDNA 2 NPU** to track how objects move between frames while the GPU keeps rendering the game. The GPU then uses that motion data to draw extra frames. It also checks for fine details that stay in place, like a crosshair, to help keep them steady.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/visuals/02_npu_offload_flow-dark.png">
-    <img src="assets/visuals/02_npu_offload_flow.png" width="840" alt="The GPU captures game frames and sends them to the NPU for motion estimation. The GPU uses that motion data to draw intermediate frames.">
-  </picture>
+  <a href="assets/visuals/02_npu_offload_flow.png#gh-light-mode-only"><img src="assets/visuals/02_npu_offload_flow.png" width="840" alt="The GPU captures game frames and sends them to the NPU for motion estimation. The GPU uses that motion data to draw intermediate frames."></a>
+  <a href="assets/visuals/02_npu_offload_flow-dark.png#gh-dark-mode-only"><img src="assets/visuals/02_npu_offload_flow-dark.png" width="840" alt="The GPU captures game frames and sends them to the NPU for motion estimation. The GPU uses that motion data to draw intermediate frames."></a>
 </p>
 
 ## Common questions
