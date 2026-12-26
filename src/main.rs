@@ -399,6 +399,12 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         float2 uv0 = i.uv + float2(fl.xy) * (uAlpha * 2.0);
         float2 uv1 = i.uv + float2(fl.zw) * ((1.0 - uAlpha) * 2.0);
 
+        // Soft screen-edge validity fade (eliminates border pixel smearing on fast 75px/frame pans, 0 extra fetches!)
+        float2 oob0 = max(max(-uv0, uv0 - 1.0), 0.0) * uRes;
+        float2 oob1 = max(max(-uv1, uv1 - 1.0), 0.0) * uRes;
+        min16float v0 = min16float(1.0) - smoothstep(min16float(0.0), min16float(2.0), (min16float)max(oob0.x, oob0.y));
+        min16float v1 = min16float(1.0) - smoothstep(min16float(0.0), min16float(2.0), (min16float)max(oob1.x, oob1.y));
+
         min16float3 best_c0 = (min16float3)t0.Sample(samp, saturate(uv0)).rgb;
         min16float3 best_c1 = (min16float3)t1.Sample(samp, saturate(uv1)).rgb;
         min16float3 d = abs(best_c0 - best_c1);
@@ -411,9 +417,16 @@ float4 ps_warp(VSOut i) : SV_TARGET {
                                  smoothstep(min16float(6.0), min16float(18.0), fb_err) * min16float(0.75));
         min16float sharp_m = smoothstep(min16float(0.32), min16float(0.68), m_alpha);
         min16float final_m = lerp(m_alpha, sharp_m, ghost_w);
+        // Apply screen-edge validity weights (if one source is off-screen, seamlessly favor the in-bounds source)
+        min16float w0 = final_m * v0;
+        min16float w1 = (min16float(1.0) - final_m) * v1;
+        min16float wsum = w0 + w1;
+        if (wsum > min16float(0.01)) {
+            final_m = w0 / wsum;
+        }
         out_col = float3(lerp(best_c1, best_c0, final_m));
 
-        // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, zero ringing!)
+        // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, attenuated on A-dominant disocclusions!)
         if ((uFlags & 4) != 0) {
             float2 px = 1.0 / uRes;
             float3 n = t1.Sample(samp, saturate(uv1 + float2( 0.0, -px.y))).rgb;
@@ -423,7 +436,8 @@ float4 ps_warp(VSOut i) : SV_TARGET {
             float3 mn = min(out_col, min(min(n, s), min(w, e)));
             float3 mx = max(out_col, max(max(n, s), max(w, e)));
             float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 0.001));
-            float3 wt = -0.145 * sqrt(amp);
+            float cas_att = 1.0 - float(ghost_w * final_m);
+            float3 wt = (-0.145 * cas_att) * sqrt(amp);
             out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
         }
     }
@@ -1721,8 +1735,19 @@ fn main() {
             } else {
                 now_qpc
             };
-            let dt = now.duration_since(last_cap).as_secs_f64().clamp(0.008, 0.100);
-            ema_dt_s = ema_dt_s * 0.78 + dt * 0.22;
+            let raw_dt = now.duration_since(last_cap).as_secs_f64();
+            if raw_dt > 0.200 && real_frames > 0 {
+                // Game hitch / pause (>200ms): start new generation so we NEVER warp across a freeze or pollute EMA!
+                capture_gen = capture_gen.wrapping_add(1);
+                stage_pending = [false; 2];
+                flow_slots = [FlowSlot::default(); 2];
+                active_id_b = 0;
+                has_prev_p = false;
+                next_adaptive_tick = now;
+            } else {
+                let dt = raw_dt.clamp(0.008, 0.100);
+                ema_dt_s = ema_dt_s * 0.78 + dt * 0.22;
+            }
             last_cap = now;
             real_frames += 1;
             fps_win_real += 1;
@@ -1934,7 +1959,7 @@ fn main() {
 
         // UNIFIED Fractional-Clock Pacing for ALL modes (2X / 3X / A72 / A90 / A120):
         // Decoupled smooth clock absorbs uneven UE5 frametimes (zero 1.9ms/30ms sawtooth spikes, zero 30/60 runaway!).
-        if warmup_frames == 0 && (has_uploaded_flow || !active) {
+        if warmup_frames == 0 && (has_uploaded_flow || !active || real_frames > 0) {
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
             let target_fps: f64 = if !active {
                 base_fps.clamp(24.0, 60.0)
@@ -1984,23 +2009,23 @@ fn main() {
                     }
                 }
                 if chosen.is_none() {
-                    // S outside active intervals: if past latest qpc_b pick latest; else pick earliest
-                    let mut best_latest: Option<usize> = None;
+                    // Gap / out-of-range rule: prefer latest alive pair with qpc_b <= s_now (hold qpc_b, NEVER jump forward!).
+                    let mut best_past: Option<usize> = None;
                     let mut best_earliest: Option<usize> = None;
                     for idx in 0..n_slots {
                         if !alive[idx] { continue; }
-                        best_latest = match best_latest {
-                            Some(p) if flow_slots[p].id_b >= flow_slots[idx].id_b => Some(p),
-                            _ => Some(idx),
-                        };
+                        if flow_slots[idx].qpc_b <= s_now {
+                            best_past = match best_past {
+                                Some(p) if flow_slots[p].qpc_b >= flow_slots[idx].qpc_b => Some(p),
+                                _ => Some(idx),
+                            };
+                        }
                         best_earliest = match best_earliest {
                             Some(p) if flow_slots[p].qpc_a <= flow_slots[idx].qpc_a => Some(p),
                             _ => Some(idx),
                         };
                     }
-                    if let (Some(el), Some(la)) = (best_earliest, best_latest) {
-                        chosen = if s_now < flow_slots[el].qpc_a { Some(el) } else { Some(la) };
-                    }
+                    chosen = best_past.or(best_earliest);
                 }
 
                 let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if let Some(fi) = chosen {
