@@ -6,40 +6,40 @@
 
 <p align="center">
   <b>Real-time Game Frame Generation offloaded to the 50 TOPS AMD XDNA 2 NPU</b><br/>
-  Native Rust · Direct3D 11 · HLSL · Windows ML (VitisAI EP) · RIFE v4.26 INT8
+  Native Rust · Direct3D 11 · HLSL FP16 · Windows ML (VitisAI EP) · RIFE v4.25 Native BFloat16
 </p>
 
 ---
 
 ## Why?
 
-On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryzen AI 300 laptops, traditional GPU frame generators (FSR FG, Lossless Scaling) compete with the game for the same power-limited iGPU — costing **20–30% of your base FPS**.
+On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryzen AI 300 laptops, traditional GPU frame generators (FSR FG, Lossless Scaling) compete with the game for the same power-limited iGPU — costing **20–30% of your base FPS** and adding severe GPU queue latency.
 
-**NPU FrameGen** moves the optical-flow neural network (**RIFE v4.26 B0**, INT8 QDQ pre-compiled to XDNA 2 EP Context) onto the **dedicated AMD XDNA 2 NPU**, leaving the Radeon 890M iGPU free for the game.
+**NPU FrameGen (`v0.4.0`)** moves the optical-flow neural network (**RIFE v4.25 Lite `block0`**, compiled 100% natively to **XDNA 2 `bfloat16`**, 12.1× lower MAE than INT8) onto the **dedicated AMD XDNA 2 NPU**, leaving the Radeon 890M iGPU free for the game.
 
-### Verified Benchmarks — *Death Stranding* (13W TDP, FSR 4.1.2 INT8 Lite Quality)
+### Verified Benchmarks — ROG Xbox Ally X (1600×900)
 
-| Mode (ROG Xbox Ally X, 13W) | Output FPS | 1% Low | p99 Frametime | Base FPS Drop |
+| Title & Mode | Output FPS | Base Game FPS | p95 / Max Frametime | Overlay GPU Busy |
 |---|---:|---:|---:|---:|
-| No FrameGen (1080p) | `41–44 FPS` | `31.6 FPS` | `31.67 ms` | — |
-| OptiScaler + FSR FG (GPU, 1080p) | `62.2 FPS` | `44.9 FPS` | `22.25 ms` | `−24% .. −30%` |
-| **NPU FrameGen (XDNA 2, 1080p 2×)** | **`71.2–74.4 FPS`** | **`60.0 FPS`** | **`16.68 ms`** | **`−13% .. −20%`** |
-| **NPU FrameGen (XDNA 2, 900p 2×)** | **`82–84.7 FPS`** | **`71.0 FPS`** | **`14.40 ms`** | **`~2–4%` (−1–2 FPS)** |
+| *The Outer Worlds 2* — Lossless Scaling (`A120`) | `34.8 FPS` | `16.1 FPS` | `max 121.9 ms` | `11.59 ms` |
+| *The Outer Worlds 2* — **NPU FrameGen `v0.4.0` (`A120`)** | **`90–95 FPS`** | **`22.4–23.1 FPS`** | **`p95 12.9 ms / max 14.4 ms`** (`std 1.1 ms`) | **`4.87 ms`** |
+| *Death Stranding* — No FrameGen | `47.0 FPS` | `47.0 FPS` | `p95 24.96 ms` | — |
+| *Death Stranding* — **NPU FrameGen `v0.4.0` (`2X`)** | **`82.8 FPS`** | **`41.4 FPS`** | **`p95 13.24 ms / max 15.15 ms`** | **`4.87 ms`** |
 
 ---
 
 ## Features
 
-- **Zero-injection universal overlay:** Works on any Borderless / Windowed game via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, 100% `Hardware: Independent Flip`). Anti-cheat friendly.
-- **Pre-compiled XDNA 2 EP Context (~1.7s startup):** Runs `RIFE v4.26 encode + block0` at `384×224` (~3.8 ms on XDNA 2 NPU) and outputs native `192×112` `R16G16B16A16_SNORM` flow + `R8_UNORM` occlusion mask.
-- **Zero-stall pipelined architecture:** Dedicated high-priority NPU worker thread, 4-texture GPU ring, triple-buffered `DO_NOT_WAIT` staging readback, `frame_id` staleness guard, scene-cut detection, and auto-idle NPU sleep on static screens.
-- **Modes:** Fixed **`2X` / `3X`** + true fractional-clock Adaptive (**`A72` / `A90` / `A120`**).
+- **Native XDNA 2 `bfloat16` Optical Flow (~4.75 ms):** Runs `RIFE v4.25` (`rife_encode_384x224_ctx.onnx` + native `bfloat16` `rife_block0_384x224_ctx.onnx`, optional `rife_block1_384x224_ctx.onnx`) with zero INT8 quantization clipping or calibration needed.
+- **Ultra-Low-Latency `EXP_AB` Pipeline:** Early `DO_NOT_WAIT` staging readback (~4.0 ms) + Win32 Event `WaitForMultipleObjects` NPU wakeup (~0.35 ms) + 2-slot refined flow (`flow_ref[0..2]`) + unified QPC `LastPresentTime` timeline (`S = t − D`) with strict monotonic pair/generation contracts.
+- **Zero-injection universal overlay:** Works on any Borderless / Windowed game via DXGI Desktop Duplication + Flip-Model VRR (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `Hardware: Independent Flip`). Standard Win32 `RegisterHotKey` (no `WH_KEYBOARD_LL` global keyboard hook).
+- **Unified Decoupled Fractional Clock:** Smooth jitter-absorbing pacing for all 5 modes — **`2X` / `3X` / `A72` / `A90` / `A120`** — powered by Windows 11 High-Resolution Waitable Timers (0% CPU spin).
+- **True 0% GPU/NPU Idle:** Releases DXGI Desktop Duplication and skips all GPU/NPU work when FG is OFF.
+- **Per-Game Auto-Profiles (`npu_fg_profiles.ini`):** Automatically detects the active game `.exe` and loads/saves its preferred `MODE / FLOW / SHARP / GRAPH / FPS` settings.
 - **In-Game Overlay & Controls:**
   - Lossless-Scaling-style FPS pill (`real / out`) + SteamOS Gamescope-style live frametime graph.
-  - **7-row Gamepad Menu (`View + Menu`):** `MODE`, `SHARP` (AMD CAS), `SPLIT` (50/50 comparison), `GRAPH`, `FPS`, `BOOT` (Windows logon autostart), `FG`, with XInput rumble feedback and persistent `npu_fg.cfg`.
-  - **System Tray Icon:** Left-click to toggle FG, right-click for Toggle / Menu / Start at Windows Boot / Quit.
-  - **Auto-discovery of WinML AMD NPU EP:** Automatically locates the latest installed `Microsoft.WinML.AMD.NPU.EP.Framework*` package in `WindowsApps`.
-  - **100% touchscreen & mouse click-through** + automatic resolution-switch recovery (`DXGI_ERROR_ACCESS_LOST`).
+  - **8-row Gamepad Menu (`View + Menu`):** `MODE`, `FLOW` (`B0/B1`), `SHARP` (AMD CAS with parity on real & generated frames), `SPLIT`, `GRAPH`, `FPS`, `BOOT`, `FG`, with XInput rumble feedback.
+  - **System Tray Icon** + auto-discovery of `Microsoft.WinML.AMD.NPU.EP.Framework*` in `WindowsApps` + automatic resolution-switch recovery.
 
 ---
 
@@ -60,8 +60,10 @@ On 13–17W handhelds like the **ROG Xbox Ally X (Ryzen AI Z2 Extreme)** or Ryze
 - **Hardware:** AMD Ryzen AI PC / Handheld with **XDNA 2 NPU** (e.g., ROG Xbox Ally X / Ryzen AI Z2 Extreme, Ryzen AI 300 Strix Point / Strix Halo).
 - **OS:** Windows 11 with **Windows ML AMD NPU Execution Provider** (`Microsoft.WinML.AMD.NPU.EP.Framework`).
 - **Runtime files placed alongside `npu_fg.exe`:**
-  - `onnxruntime.dll` (ONNX Runtime 1.25+ WinML build)
-  - `rife426_encode_384x224_ctx.onnx` & `rife426_block0_384x224_ctx.onnx` (INT8 QDQ XDNA 2 EP Context models)
+  - `onnxruntime.dll` (ONNX Runtime 1.25.2+ WinML build)
+  - `rife_encode_384x224_ctx.onnx` (XDNA 2 EP Context)
+  - `rife_block0_384x224_ctx.onnx` (RIFE v4.25 Lite native XDNA 2 **`bfloat16`** EP Context)
+  - `rife_block1_384x224_ctx.onnx` (optional B1 refinement model)
 
 ### Build from source
 

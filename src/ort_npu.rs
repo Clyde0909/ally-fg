@@ -121,7 +121,11 @@ impl NpuFlowEngine {
                 return Err("OrtGetApiBase()->GetApi(22) returned null".into());
             }
 
-            let is_v426 = enc_model.contains("rife426");
+            let is_v426 = std::path::Path::new(enc_model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.contains("rife426"))
+                .unwrap_or(false);
             let mut engine = Self {
                 _lib: lib,
                 api,

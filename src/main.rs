@@ -421,12 +421,15 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         min16float w0 = final_m * v0;
         min16float w1 = (min16float(1.0) - final_m) * v1;
         min16float wsum = w0 + w1;
+        min16float vsum = v0 + v1;
         if (wsum > min16float(0.01)) {
             final_m = w0 / wsum;
+        } else if (vsum > min16float(0.01)) {
+            final_m = v0 / vsum;
         }
         out_col = float3(lerp(best_c1, best_c0, final_m));
 
-        // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, attenuated on A-dominant disocclusions!)
+        // AMD FidelityFX CAS-inspired Contrast Adaptive Sharpening (~0.15ms GPU, attenuated on disocclusions & OOB B!)
         if ((uFlags & 4) != 0) {
             float2 px = 1.0 / uRes;
             float3 n = t1.Sample(samp, saturate(uv1 + float2( 0.0, -px.y))).rgb;
@@ -436,7 +439,7 @@ float4 ps_warp(VSOut i) : SV_TARGET {
             float3 mn = min(out_col, min(min(n, s), min(w, e)));
             float3 mx = max(out_col, max(max(n, s), max(w, e)));
             float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 0.001));
-            float cas_att = 1.0 - float(ghost_w * final_m);
+            float cas_att = (1.0 - float(ghost_w * final_m)) * float(v1);
             float3 wt = (-0.145 * cas_att) * sqrt(amp);
             out_col = saturate((out_col + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
         }
@@ -2040,19 +2043,30 @@ fn main() {
                     } else {
                         1.0
                     };
-                    let m = if !active || is_idle_static || fs.scene_cut || a >= 0.96 {
+                    let mut m = if !active || is_idle_static || fs.scene_cut || a >= 0.96 {
                         1
                     } else if a <= 0.04 {
                         2
                     } else {
                         0
                     };
-                    let p = match m {
+                    let mut p = match m {
                         2 => fs.qpc_a,
                         1 => fs.qpc_b,
                         _ => fs.qpc_a + (a as f64) * span,
                     };
-                    (fs.slot_a, fs.slot_b, fi, a, m, p)
+                    // Strict intra-generation monotonic P guard (prevents R1 -> R0 rollback after >200ms pause!)
+                    if has_prev_p && p < prev_p_s - 0.0005 {
+                        if fs.qpc_b >= prev_p_s - 0.0005 {
+                            m = 1;
+                            p = fs.qpc_b;
+                            (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
+                        } else {
+                            (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc.max(prev_p_s))
+                        }
+                    } else {
+                        (fs.slot_a, fs.slot_b, fi, a, m, p)
+                    }
                 } else {
                     (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
                 };
