@@ -2,72 +2,59 @@
   <img src="assets/icon.png" width="84" alt="">
 </p>
 
-<h1 align="center">NPU FrameGen</h1>
+<h1 align="center">Ally FrameGen</h1>
 
 <p align="center">
   <strong>More FPS on screen at low power settings.</strong><br>
-  Built for Windows 11 handhelds with an AMD XDNA 2 NPU.
+  Built for the ROG Xbox Ally X and other Windows 11 handhelds with an AMD XDNA 2 NPU.
 </p>
 
 <p align="center">
-  <a href="#get-started">Get started</a> &nbsp; · &nbsp;
-  <a href="#performance-at-13-w">Benchmarks</a> &nbsp; · &nbsp;
+  <a href="assets/menu-fh6.png"><img src="assets/ally-x.png" width="896" alt="ROG Xbox Ally X showing the Ally FrameGen menu, FPS counter and frame-time graph over a nighttime race in Forza Horizon 6. Open the full-size menu preview."></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/SDil/ally-fg/releases/latest"><img src="assets/download.svg" width="300" alt="Download for Windows x64 from the latest GitHub release"></a>
+</p>
+
+<p align="center">
+  <a href="#install"><strong>Install</strong></a> &nbsp; · &nbsp;
+  <a href="#uninstall"><strong>Uninstall</strong></a> &nbsp; · &nbsp;
   <a href="#controls">Controls</a> &nbsp; · &nbsp;
   <a href="#fps-and-frame-times">Read the graph</a> &nbsp; · &nbsp;
   <a href="#try-it-on-youtube">YouTube</a> &nbsp; · &nbsp;
+  <a href="#performance-at-13-w">Benchmarks</a> &nbsp; · &nbsp;
   <a href="#common-questions">FAQ</a>
 </p>
 
-NPU FrameGen was built for gaming on the go. If you like to play at **13–17 W**, you can keep that power setting and get smoother motion by adding frames between the ones your game renders.
+Ally FrameGen was built for gaming on the go. If you like to play at **13–17 W**, you can keep that power setting and get smoother motion by adding frames between the ones your game renders.
 
 To keep GPU overhead low, the app runs motion estimation on your AMD chip’s AI processor (the **NPU**). The GPU still captures and draws frames, so the game’s own FPS can drop, especially when the GPU is already busy.
-
-It also works with [YouTube videos](#try-it-on-youtube) in your browser.
-
-<p align="center">
-  <img src="assets/menu-coast.png" width="896" alt="NPU FrameGen menu over a coastal racing illustration. Mode 2X, graph and FPS on.">
-  <br>
-  <sub>Live menu design rendered with the app’s shader over an AI-generated illustration. FPS and frame times are examples.</sub>
-</p>
-
-## Performance at 13 W
-
-In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, NPU FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile.
-
-| Frame generation | 1080p output | 900p output |
-|---|---:|---:|
-| Off | 42.1 FPS | 51.3 FPS |
-| **NPU FrameGen 2X** | **74.9 FPS** | **89.4 FPS** |
-| OptiScaler FSR FG 2X | 63.3 FPS | 79.5 FPS |
-| Lossless Scaling LSFG 3.0 2X | 58.2 FPS | 71.2 FPS |
-
-Across both resolutions, the estimated drop in the game’s own frame rate was **11–13%** with NPU FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game rate by dividing 2X output by two.
-
-<sub>NPU FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
 
 ## What you need
 
 - **Windows 11** and an **AMD XDNA 2 NPU**. Tested on the ROG Xbox Ally X with the Ryzen AI Z2 Extreme.
 - The AMD NPU driver and the Windows ML AMD NPU Execution Provider.
-- A game in **Borderless Windowed** or **Windowed** mode, or a video playing in your browser.
+- A game in **Borderless Windowed** or **Windowed** mode.
 
-## Get started
+## Install
 
-1. Open **Releases** on this GitHub project. Download the Windows x64 package. If the app and runtime ZIP are listed separately, download both from the same release.
-2. Extract the ZIP to a folder you can write to. Make sure `npu_fg.exe` is next to `onnxruntime.dll` and the `.onnx` files.
-3. Open your game or start a video. Double-click `npu_fg.exe`, then switch back to the game or browser.
+Ally FrameGen is portable. No installer is needed.
+
+1. Download the Windows x64 package from [Releases](https://github.com/SDil/ally-fg/releases). If the app and runtime ZIP are listed separately, download both from the same release.
+2. Extract the ZIP into its own folder, such as `Documents\Ally FrameGen`. Make sure `ally_fg.exe` is next to `onnxruntime.dll` and the `.onnx` files.
+3. Open your game. Double-click `ally_fg.exe`, then switch back to the game.
 
 **Frame generation is already on.** Look for the FPS counter in the top-left corner.
 
 In a game, try a slow camera turn. At **40 captured FPS**, the default **2X** mode aims for **80 FPS** on screen. Press **Alt + Page Up** to turn frame generation off, then again to compare.
 
-## Try it on YouTube
+## Uninstall
 
-Play a video with a slow camera pan, like a drone shot over a city. Let the player controls fade away, then press **Alt + Page Up** to compare how smoothly the buildings move across the screen. No browser extension needed.
-
-Start with **2X**. If the white counter reads **30**, the app aims for **60 FPS** on screen. Playback speed stays the same.
-
-The white counter tracks screen updates, so it can differ from the video's own frame rate. A moving cursor or an animated page can change the reading.
+1. If you enabled **BOOT**, turn it off in the app menu. You can also right-click the tray icon and uncheck **Start at Windows Boot**.
+2. Right-click the tray icon and choose **Quit NPU-FG**, or press **Ctrl + Alt + Q**.
+3. To keep your settings, copy `ally_fg.cfg` and `ally_fg_profiles.ini` somewhere else.
+4. Delete the folder you created during installation.
 
 ## Controls
 
@@ -99,7 +86,7 @@ Right-click the icon in the Windows system tray to toggle frame generation, open
 ## FPS and frame times
 
 <p align="center">
-  <img src="assets/fps-coast.png" width="588" alt="Example overlay showing 40 captured FPS, 80 output FPS and a green frame-time graph with a yellow bump and a red spike.">
+  <img src="assets/fps-fh6.png" width="588" alt="Example overlay showing 40 captured FPS, 80 output FPS and a green frame-time graph with a yellow bump and a red spike.">
 </p>
 
 | In this example | What it means |
@@ -121,6 +108,29 @@ Start with **MODE** set to **2X**. For games, aim for at least **30 captured FPS
 
 The app remembers your mode, FPS counter and graph preferences for each game.
 
+## Try it on YouTube
+
+Ally FrameGen also works with YouTube in your browser. Try a video with a slow camera pan, like a drone shot over a city. Let the player controls fade away, then press **Alt + Page Up** to compare how smoothly the buildings move across the screen. No browser extension needed.
+
+Start with **2X**. If the white counter reads **30**, the app aims for **60 FPS** on screen. Playback speed stays the same.
+
+The white counter tracks screen updates, so it can differ from the video's own frame rate. A moving cursor or an animated page can change the reading.
+
+## Performance at 13 W
+
+In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen raised output from **42.1 to 74.9 FPS at 1080p** and from **51.3 to 89.4 FPS at 900p** on the same 13 W Silent profile.
+
+| Frame generation | 1080p output | 900p output |
+|---|---:|---:|
+| Off | 42.1 FPS | 51.3 FPS |
+| **Ally FrameGen 2X** | **74.9 FPS** | **89.4 FPS** |
+| OptiScaler FSR FG 2X | 63.3 FPS | 79.5 FPS |
+| Lossless Scaling LSFG 3.0 2X | 58.2 FPS | 71.2 FPS |
+
+Across both resolutions, the estimated drop in the game’s own frame rate was **11–13%** with Ally FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game rate by dividing 2X output by two.
+
+<sub>Ally FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
+
 ## Common questions
 
 **The FPS counter is high, but the controls feel slow. What helps?**
@@ -136,7 +146,7 @@ The app runs in the system tray. Look under the hidden icons near the Windows cl
 Check that the runtime ZIP is extracted and the files below are in the same folder. If they’re present, check your AMD NPU driver and the Windows ML provider (`Microsoft.WinML.AMD.NPU.EP.Framework`).
 
 ```text
-npu_fg.exe
+ally_fg.exe
 onnxruntime.dll
 rife_encode_384x224_ctx.onnx
 rife_block0_384x224_ctx.onnx
@@ -144,16 +154,15 @@ rife_block0_384x224_ctx.onnx
 
 **Can I use it in multiplayer games?**
 
-NPU FrameGen captures the screen and draws an overlay without injecting code into the game. Check your game’s rules for third-party overlays before using it online.
+Ally FrameGen captures the screen and draws an overlay without injecting code into the game. Check your game’s rules for third-party overlays before using it online.
 
-<details>
-<summary><strong>Startup, updates and removal</strong></summary>
+**How do I start Ally FrameGen with Windows?**
 
-- To start with Windows, enable **BOOT** in the menu. The app starts in the tray with frame generation off.
-- To update, quit the app and replace the app and runtime files together. Keep `npu_fg.cfg` and `npu_fg_profiles.ini` to preserve your settings.
-- To uninstall, turn off **BOOT**, quit the app and delete its folder.
+Enable **BOOT** in the menu. The app starts in the tray with frame generation off.
 
-</details>
+**How do I update without losing my settings?**
+
+Quit the app and replace the app and runtime files together. Keep `ally_fg.cfg` and `ally_fg_profiles.ini` in the same folder.
 
 <details>
 <summary><strong>Build from source</strong></summary>
@@ -164,12 +173,12 @@ On Windows, run the following command from the project folder with Rust and the 
 cargo build --release --locked
 ```
 
-Copy `target\release\npu_fg.exe` into the extracted runtime folder. The runtime files are distributed separately from the source code.
+Copy `target\release\ally_fg.exe` into the extracted runtime folder. The runtime files are distributed separately from the source code.
 
 To start in the tray with frame generation off, run this from the runtime folder.
 
 ```powershell
-.\npu_fg.exe --start-hidden
+.\ally_fg.exe --start-hidden
 ```
 
 </details>
@@ -177,3 +186,5 @@ To start in the tray with frame generation off, run this from the runtime folder
 ## License
 
 [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+<sub>Preview images from <a href="https://rog.asus.com/us/gaming-handhelds/rog-ally/rog-xbox-ally-x-2025/gallery/">ASUS</a> and <a href="https://store.steampowered.com/app/2483190/Forza_Horizon_6/">Forza Horizon 6</a>. Overlay values are illustrative.</sub>

@@ -1,5 +1,5 @@
 [package]
-name = "npu_fg"
+name = "ally_fg"
 version = "0.4.3-rc.1"
 edition = "2021"
 description = "Real-time Game Frame Generation on AMD XDNA 2 NPU (Rust + Direct3D 11 + RIFE)"

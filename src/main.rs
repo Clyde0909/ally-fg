@@ -533,7 +533,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let boot_flags = MF_STRING | if AUTOSTART_STATE.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
                     let _ = AppendMenuW(hmenu, boot_flags, IDM_TRAY_BOOT, w!("Start at Windows Boot"));
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_QUIT, w!("Quit NPU-FG"));
+                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_QUIT, w!("Quit Ally FrameGen"));
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = SetForegroundWindow(hwnd);
@@ -591,7 +591,7 @@ fn add_tray_icon(hwnd: HWND) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = load_app_icon();
-        let tip: Vec<u16> = "NPU FrameGen (XDNA 2) - View+Menu / View+R3".encode_utf16().collect();
+        let tip: Vec<u16> = "Ally FrameGen (XDNA 2) - Alt+PgUp / Alt+PgDn".encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -744,13 +744,13 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn cfg_path() -> PathBuf {
-    app_dir().join("npu_fg.cfg")
+    app_dir().join("ally_fg.cfg")
 }
 
 fn is_autostart_enabled() -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("reg.exe")
-        .args(["query", RUN_KEY, "/v", "NPU_FG"])
+        .args(["query", RUN_KEY, "/v", "Ally_FG"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success())
@@ -760,14 +760,18 @@ fn is_autostart_enabled() -> bool {
 fn set_autostart(enable: bool) -> bool {
     use std::os::windows::process::CommandExt;
     if enable {
-        let exe = std::env::current_exe().unwrap_or_else(|_| app_dir().join("npu_fg.exe"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| app_dir().join("ally_fg.exe"));
         // GUI subsystem binary runs without a console window, so launch directly (no VBS needed!)
         let val = format!("\"{}\" --start-hidden", exe.to_string_lossy());
         let _ = std::process::Command::new("reg.exe")
-            .args(["add", RUN_KEY, "/v", "NPU_FG", "/t", "REG_SZ", "/d", &val, "/f"])
+            .args(["add", RUN_KEY, "/v", "Ally_FG", "/t", "REG_SZ", "/d", &val, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     } else {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", RUN_KEY, "/v", "Ally_FG", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         let _ = std::process::Command::new("reg.exe")
             .args(["delete", RUN_KEY, "/v", "NPU_FG", "/f"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -786,7 +790,7 @@ struct ProfileCfg {
 }
 
 fn profiles_path() -> PathBuf {
-    app_dir().join("npu_fg_profiles.ini")
+    app_dir().join("ally_fg_profiles.ini")
 }
 
 fn parse_profiles_str(txt: &str) -> BTreeMap<String, ProfileCfg> {
@@ -839,7 +843,7 @@ fn load_profiles() -> BTreeMap<String, ProfileCfg> {
 }
 
 fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
-    let mut out = String::from("# NPU-FG Per-Game Auto-Profiles (managed automatically)\n");
+    let mut out = String::from("# Ally FrameGen Per-Game Auto-Profiles (managed automatically)\n");
     for (exe, cfg) in profiles {
         out.push_str(&format!(
             "\n[{exe}]\nmode_idx={}\nshow_graph={}\nshow_fps={}\nuse_b1={}\n",
@@ -874,6 +878,7 @@ fn get_foreground_game_exe() -> Option<String> {
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         let exe = Path::new(&full).file_name()?.to_string_lossy().to_ascii_lowercase();
         const IGNORED: &[&str] = &[
+            "ally_fg.exe",
             "npu_fg.exe",
             "explorer.exe",
             "searchhost.exe",
@@ -936,13 +941,13 @@ fn show_msg_box(title: &str, msg: &str, is_error: bool) {
 }
 
 fn main() {
-    // Prevent accidental double-launch when double-clicking npu_fg.exe
+    // Prevent accidental double-launch when double-clicking ally_fg.exe
     let _single_instance_mutex = unsafe {
-        let h = CreateMutexW(None, false, w!("Local\\NPU_FG_SingleInstance_v1")).ok();
+        let h = CreateMutexW(None, false, w!("Local\\AllyFG_SingleInstance_v1")).ok();
         if GetLastError() == ERROR_ALREADY_EXISTS {
             show_msg_box(
-                "NPU FrameGen",
-                "NPU FrameGen is already running in the system tray.\n\nPress Alt+PageUp (or View+R3) to toggle FrameGen, or Alt+PageDown (View+Menu) to open the menu.",
+                "Ally FrameGen",
+                "Ally FrameGen is already running in the system tray.\n\nPress Alt+PageUp (or View+R3) to toggle FrameGen, or Alt+PageDown (View+Menu) to open the menu.",
                 false,
             );
             if let Some(mh) = h { let _ = CloseHandle(mh); }
@@ -1093,9 +1098,9 @@ fn main() {
         Ok(Err(err)) => {
             eprintln!("[NPU-FG] Startup error: {err}");
             show_msg_box(
-                "NPU FrameGen — Startup Error",
+                "Ally FrameGen — Startup Error",
                 &format!(
-                    "Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}\n\nPlease make sure:\n1. onnxruntime.dll and rife_*_ctx.onnx are in the same folder as npu_fg.exe\n2. You are on Windows 11 with an AMD XDNA 2 NPU and Windows ML AMD NPU EP installed."
+                    "Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}\n\nPlease make sure:\n1. onnxruntime.dll and rife_*_ctx.onnx are in the same folder as ally_fg.exe\n2. You are on Windows 11 with an AMD XDNA 2 NPU and Windows ML AMD NPU EP installed."
                 ),
                 true,
             );
@@ -1103,7 +1108,7 @@ fn main() {
         }
         Err(err) => {
             eprintln!("[NPU-FG] NPU worker channel closed: {err}");
-            show_msg_box("NPU FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
+            show_msg_box("Ally FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
             return;
         }
     };
@@ -1935,8 +1940,8 @@ fn main() {
                         window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                         show_msg_box(
-                            "NPU FrameGen — Inference Error",
-                            &format!("NPU inference failed repeatedly and FrameGen was paused:\n\n{err}\n\nYour game remains running. Check that the ONNX models match this version of NPU FrameGen."),
+                            "Ally FrameGen — Inference Error",
+                            &format!("NPU inference failed repeatedly and FrameGen was paused:\n\n{err}\n\nYour game remains running. Check that the ONNX models match this version of Ally FrameGen."),
                             true,
                         );
                         npu_err_streak = 0;
