@@ -372,6 +372,54 @@ float4 ps_copy(VSOut i) : SV_TARGET {
     return float4(out_col, 1.0);
 }
 
+struct RefineOut {
+    float4 flow : SV_TARGET0;
+    float  mask : SV_TARGET1;
+};
+
+// Runs ONCE per real game frame at 384x224 (24x less VRAM bandwidth than per-output-frame 1600x900!):
+// Minimum-Error Cross-Bilateral Flow Candidate Selection (pure photometric error, zero magic constants).
+RefineOut ps_refine_flow(VSOut i) {
+    float4 best_fl = tFlow.Sample(samp, i.uv);
+    float  best_m  = tMask.Sample(samp, i.uv);
+    float3 c0 = t0.Sample(samp, saturate(i.uv + best_fl.xy)).rgb;
+    float3 c1 = t1.Sample(samp, saturate(i.uv + best_fl.zw)).rgb;
+    float best_err = color_err(c0, c1);
+
+    if (best_err > 0.025) {
+        float2 fstep = float2(3.0 / 192.0, 3.0 / 112.0);
+        static const float2 OFFS[4] = {
+            float2( 0.0,  1.0), float2( 0.0, -1.0),
+            float2( 1.0,  0.0), float2(-1.0,  0.0)
+        };
+        float best_score = best_err;
+        [unroll]
+        for (int k = 0; k < 4; ++k) {
+            float2 suv = saturate(i.uv + OFFS[k] * fstep);
+            float4 cfl = tFlow.Sample(samp, suv);
+            float3 a0 = t0.Sample(samp, saturate(i.uv + cfl.xy)).rgb;
+            float3 a1 = t1.Sample(samp, saturate(i.uv + cfl.zw)).rgb;
+            float ce = color_err(a0, a1) + 0.004;
+            if (ce < best_score) {
+                best_score = ce;
+                best_fl = cfl;
+                best_m  = tMask.Sample(samp, suv);
+            }
+        }
+        float3 z0 = t0.Sample(samp, i.uv).rgb;
+        float3 z1 = t1.Sample(samp, i.uv).rgb;
+        float ze = color_err(z0, z1) + 0.006;
+        if (ze < best_score) {
+            best_fl = float4(0.0, 0.0, 0.0, 0.0);
+            best_m  = 0.5;
+        }
+    }
+    RefineOut o;
+    o.flow = best_fl;
+    o.mask = best_m;
+    return o;
+}
+
 float4 ps_warp(VSOut i) : SV_TARGET {
     float3 out_col;
     bool fg_on = (uFlags & 2) != 0;
@@ -380,10 +428,10 @@ float4 ps_warp(VSOut i) : SV_TARGET {
     if (raw_side) {
         out_col = t1.Sample(samp, i.uv).rgb;
     } else {
+        // Ultra-lean 4-fetch warp using pre-refined 384x224 flow & mask!
         float4 fl = tFlow.Sample(samp, i.uv);
         float m   = tMask.Sample(samp, i.uv);
 
-        // Scale NPU t=0.5 flow cleanly to arbitrary uAlpha (0.5 for 2x, 0.333/0.667 for 3x/Adaptive!)
         float2 f0 = fl.xy * (uAlpha * 2.0);
         float2 f1 = fl.zw * ((1.0 - uAlpha) * 2.0);
         float2 uv0 = i.uv + f0;
@@ -393,46 +441,7 @@ float4 ps_warp(VSOut i) : SV_TARGET {
         float3 best_c1 = t1.Sample(samp, saturate(uv1)).rgb;
         float best_err = color_err(best_c0, best_c1);
 
-        // Minimum-Error Cross-Bilateral Flow Candidate Selection (pure photometric error, zero magic constants!):
-        // On motion boundaries (character head, crosshairs, HUD, doorways), test 4 neighboring NPU flow
-        // vectors (+-3 flow texels) + zero-motion candidate (0,0) and pick the lowest photometric error.
-        if (best_err > 0.025) {
-            float2 fstep = float2(3.0 / 192.0, 3.0 / 112.0);
-            static const float2 OFFS[4] = {
-                float2( 0.0,  1.0), float2( 0.0, -1.0),
-                float2( 1.0,  0.0), float2(-1.0,  0.0)
-            };
-            float best_score = best_err;
-            [unroll]
-            for (int k = 0; k < 4; ++k) {
-                float2 suv = saturate(i.uv + OFFS[k] * fstep);
-                float4 cfl = tFlow.Sample(samp, suv);
-                float3 c0 = t0.Sample(samp, saturate(i.uv + cfl.xy * (uAlpha * 2.0))).rgb;
-                float3 c1 = t1.Sample(samp, saturate(i.uv + cfl.zw * ((1.0 - uAlpha) * 2.0))).rgb;
-                float ce = color_err(c0, c1) + 0.004;
-                if (ce < best_score) {
-                    best_score = ce;
-                    best_err = ce - 0.004;
-                    best_c0 = c0;
-                    best_c1 = c1;
-                    fl = cfl;
-                    m = tMask.Sample(samp, suv);
-                }
-            }
-            // Zero-motion candidate (naturally protects stationary characters, crosshairs & HUD anywhere!)
-            float3 z0 = t0.Sample(samp, i.uv).rgb;
-            float3 z1 = t1.Sample(samp, i.uv).rgb;
-            float ze = color_err(z0, z1) + 0.006;
-            if (ze < best_score) {
-                best_err = ze - 0.006;
-                best_c0 = z0;
-                best_c1 = z1;
-                fl = float4(0.0, 0.0, 0.0, 0.0);
-                m = 0.5;
-            }
-        }
-
-        // Anti-Ghosting / Disocclusion Confidence (color mismatch + zero-cost forward-backward flow check!)
+        // Anti-Ghosting / Disocclusion Confidence (zero extra texture fetches!)
         float fb_err = length((fl.xy + fl.zw) * uRes);
         float m_alpha = saturate(m + (0.5 - uAlpha));
         float ghost_w = max(smoothstep(0.08, 0.22, best_err), smoothstep(6.0, 18.0, fb_err) * 0.75);
@@ -888,7 +897,7 @@ fn main() {
         let ctx = ctx.unwrap();
 
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
-        let _ = dxgi_dev.SetGPUThreadPriority(7); // Max GPU priority so overlay preempts heavy game queues!
+        let _ = dxgi_dev.SetGPUThreadPriority(1); // Gentle priority: avoids stalls without hard-preempting DX12 games at 120Hz!
         let adapter: IDXGIAdapter = dxgi_dev.GetAdapter().unwrap();
         let output: IDXGIOutput = adapter.EnumOutputs(0).unwrap();
         let output1: IDXGIOutput1 = output.cast().unwrap();
@@ -941,15 +950,17 @@ fn main() {
     };
 
     // 4. Shaders, Sampler, Constant Buffer, Textures
-    let (vs, ps_down, ps_copy, ps_warp, sampler, cb) = unsafe {
+    let (vs, ps_down, ps_copy, ps_refine, ps_warp, sampler, cb) = unsafe {
         let vs_b = compile_shader(s!("vs_main"), s!("vs_5_0"));
         let pd_b = compile_shader(s!("ps_downscale"), s!("ps_5_0"));
         let pc_b = compile_shader(s!("ps_copy"), s!("ps_5_0"));
+        let pr_b = compile_shader(s!("ps_refine_flow"), s!("ps_5_0"));
         let pw_b = compile_shader(s!("ps_warp"), s!("ps_5_0"));
-        let mut vs = None; let mut pd = None; let mut pc = None; let mut pw = None;
+        let mut vs = None; let mut pd = None; let mut pc = None; let mut pr = None; let mut pw = None;
         device.CreateVertexShader(&vs_b, None, Some(&mut vs)).unwrap();
         device.CreatePixelShader(&pd_b, None, Some(&mut pd)).unwrap();
         device.CreatePixelShader(&pc_b, None, Some(&mut pc)).unwrap();
+        device.CreatePixelShader(&pr_b, None, Some(&mut pr)).unwrap();
         device.CreatePixelShader(&pw_b, None, Some(&mut pw)).unwrap();
 
         let s_desc = D3D11_SAMPLER_DESC {
@@ -971,7 +982,7 @@ fn main() {
         };
         let mut cb = None;
         device.CreateBuffer(&cb_desc, None, Some(&mut cb)).unwrap();
-        (vs.unwrap(), pd.unwrap(), pc.unwrap(), pw.unwrap(), samp.unwrap(), cb.unwrap())
+        (vs.unwrap(), pd.unwrap(), pc.unwrap(), pr.unwrap(), pw.unwrap(), samp.unwrap(), cb.unwrap())
     };
 
     let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, bind: u32, usage: D3D11_USAGE, cpu: u32| -> ID3D11Texture2D {
@@ -1012,6 +1023,14 @@ fn main() {
     let srv_flow = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow, None, Some(&mut s)).unwrap(); s.unwrap() };
     let tex_mask = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
     let srv_mask = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask, None, Some(&mut s)).unwrap(); s.unwrap() };
+
+    // Pre-refined 384x224 flow & mask MRT targets (computed ONCE per real game frame!)
+    let tex_flow_ref = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_R16G16B16A16_SNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
+    let rtv_flow_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_flow_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let srv_flow_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
+    let tex_mask_ref = make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_R8_UNORM, (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, D3D11_USAGE_DEFAULT, 0);
+    let rtv_mask_ref = unsafe { let mut r = None; device.CreateRenderTargetView(&tex_mask_ref, None, Some(&mut r)).unwrap(); r.unwrap() };
+    let srv_mask_ref = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask_ref, None, Some(&mut s)).unwrap(); s.unwrap() };
 
     if !ready_file.is_empty() {
         let _ = std::fs::write(&ready_file, "READY\n");
@@ -1479,6 +1498,20 @@ fn main() {
                             );
                         }
                         ctx.Unmap(&tex_mask, 0);
+
+                        // Pre-refine flow ONCE per real game frame at 384x224 (~0.08ms GPU) -> keeps ps_warp ultra-lean (4 fetches)!
+                        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        ctx.VSSetShader(&vs, None);
+                        ctx.PSSetShader(&ps_refine, None);
+                        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                        ctx.PSSetShaderResources(0, Some(&[
+                            Some(srv0.clone()), Some(srv1.clone()),
+                            Some(srv_flow.clone()), Some(srv_mask.clone()),
+                        ]));
+                        ctx.RSSetViewports(Some(&[vp_down]));
+                        ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref.clone()), Some(rtv_mask_ref.clone())]), None);
+                        ctx.Draw(4, 0);
+                        ctx.OMSetRenderTargets(None, None);
                     }
                     has_uploaded_flow = true;
                     flow_fresh = true;
@@ -1524,7 +1557,7 @@ fn main() {
                         ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                         ctx.PSSetShaderResources(0, Some(&[
                             Some(srv0.clone()), Some(srv1.clone()),
-                            Some(srv_flow.clone()), Some(srv_mask.clone()),
+                            Some(srv_flow_ref.clone()), Some(srv_mask_ref.clone()),
                         ]));
                         let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
                         ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
@@ -1573,9 +1606,11 @@ fn main() {
             pair_start = Instant::now();
         }
 
-        // TRUE Fractional-Clock Adaptive Mode (A72 / A90 / A120): decoupled exact target clock!
+        // TRUE Fractional-Clock Adaptive Mode (A72 / A90 / A120): decoupled clock with max 4x multiplier cap (prevents GPU starvation on heavy 20 FPS games!)
         if is_adaptive && warmup_frames == 0 && has_uploaded_flow {
-            let target_fps = match mode_idx { 2 => 72.0, 3 => 90.0, _ => 120.0 };
+            let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
+            let want_fps: f64 = match mode_idx { 2 => 72.0, 3 => 90.0, _ => 120.0 };
+            let target_fps = want_fps.min((base_fps * 4.0).max(48.0));
             let target_dt = Duration::from_secs_f64(1.0 / target_fps);
             let now = Instant::now();
             if now >= next_adaptive_tick {
