@@ -129,7 +129,7 @@ In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen 
 
 Across both resolutions, the estimated drop in the game’s own frame rate was **11–13%** with Ally FrameGen, **23–25%** with OptiScaler and **about 31%** with Lossless Scaling. We estimated the game rate by dividing 2X output by two.
 
-<sub>Ally FrameGen v0.4.3-rc.1 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
+<sub>Ally FrameGen v0.4.3 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
 
 ## Common questions
 
