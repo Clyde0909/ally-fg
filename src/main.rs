@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Input::XboxController::{
     XInputGetState, XInputSetState, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -43,45 +43,9 @@ const IDM_TRAY_MENU: usize = 102;
 const IDM_TRAY_QUIT: usize = 103;
 const IDM_TRAY_BOOT: usize = 104;
 
-static LL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
-static LL_ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static AUTOSTART_STATE: AtomicBool = AtomicBool::new(false);
 static USE_BLOCK1: AtomicBool = AtomicBool::new(true);
 static PENDING_ACTION: AtomicU32 = AtomicU32::new(0); // 1=toggle, 2=2x, 3=3x, 4=quit, 5=split, 6=menu, 7=autostart
-
-unsafe extern "system" fn ll_kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = kb.vkCode as u16;
-        let is_down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-        let is_up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
-
-        if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
-            if is_down { LL_CTRL_DOWN.store(true, Ordering::Relaxed); }
-            else if is_up { LL_CTRL_DOWN.store(false, Ordering::Relaxed); }
-        } else if vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0 {
-            if is_down { LL_ALT_DOWN.store(true, Ordering::Relaxed); }
-            else if is_up { LL_ALT_DOWN.store(false, Ordering::Relaxed); }
-        } else if is_down {
-            let ctrl = LL_CTRL_DOWN.load(Ordering::Relaxed)
-                || (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt = LL_ALT_DOWN.load(Ordering::Relaxed)
-                || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            if ctrl && alt {
-                match vk as u8 {
-                    b'S' => { PENDING_ACTION.store(1, Ordering::Relaxed); }
-                    b'2' => { PENDING_ACTION.store(2, Ordering::Relaxed); }
-                    b'3' => { PENDING_ACTION.store(3, Ordering::Relaxed); }
-                    b'Q' => { PENDING_ACTION.store(4, Ordering::Relaxed); }
-                    b'C' => { PENDING_ACTION.store(5, Ordering::Relaxed); }
-                    b'M' => { PENDING_ACTION.store(6, Ordering::Relaxed); }
-                    _ => {}
-                }
-            }
-        }
-    }
-    CallNextHookEx(None, code, wparam, lparam)
-}
 
 const HLSL_SRC: &str = r#"
 Texture2D t0 : register(t0);
@@ -540,6 +504,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                     let _ = DestroyMenu(hmenu);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as u32;
+            if (1..=6).contains(&id) {
+                PENDING_ACTION.store(id, Ordering::Relaxed);
             }
             LRESULT(0)
         }
@@ -1277,12 +1248,25 @@ fn main() {
         }
     };
 
-    // Install Low-Level Keyboard Hook (catches 100% of Armoury Crate macros & keyboard shortcuts BEFORE any game!)
-    let ll_hook = unsafe {
-        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0).ok();
-        eprintln!("[NPU-FG] WH_KEYBOARD_LL hook installed={}", h.is_some());
-        h
-    };
+    // Register standard Win32 global hotkeys (zero WH_KEYBOARD_LL hook -> cleaner & anti-cheat friendly!)
+    let hotkeys: [(i32, u32); 6] = [
+        (1, b'S' as u32), // Ctrl+Alt+S = Toggle FG
+        (2, b'2' as u32), // Ctrl+Alt+2 = 2X
+        (3, b'3' as u32), // Ctrl+Alt+3 = 3X
+        (4, b'Q' as u32), // Ctrl+Alt+Q = Quit
+        (5, b'C' as u32), // Ctrl+Alt+C = Split compare
+        (6, b'M' as u32), // Ctrl+Alt+M = In-game Menu
+    ];
+    let hk_mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let mut hk_ok = 0usize;
+    unsafe {
+        for &(id, vk) in &hotkeys {
+            if RegisterHotKey(hwnd, id, hk_mods, vk).is_ok() {
+                hk_ok += 1;
+            }
+        }
+    }
+    eprintln!("[NPU-FG] Registered {hk_ok}/{} Win32 hotkeys (no WH_KEYBOARD_LL hook)", hotkeys.len());
 
     eprintln!("[NPU-FG] v3.0 LIVE (mode={mode_idx}, hidden={start_hidden}, View+Menu=menu, View+R3=toggle) for {duration_s}s at {width}x{height}!");
 
@@ -1314,7 +1298,7 @@ fn main() {
                 }
             }
         }
-        // Pump Win32 messages (keeps WH_KEYBOARD_LL responsive!)
+        // Pump Win32 messages (tray icon + WM_HOTKEY)
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1954,10 +1938,10 @@ fn main() {
     }
 
     unsafe {
-        remove_tray_icon(hwnd);
-        if let Some(h) = ll_hook {
-            let _ = UnhookWindowsHookEx(h);
+        for &(id, _) in &hotkeys {
+            let _ = UnregisterHotKey(hwnd, id);
         }
+        remove_tray_icon(hwnd);
         let _ = DestroyWindow(hwnd);
         timeEndPeriod(1);
     }
