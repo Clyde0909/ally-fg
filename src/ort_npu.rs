@@ -154,7 +154,7 @@ impl NpuFlowEngine {
                 *v = 0.5;
             }
             let enc_ch_sz = ENC_H * ENC_W;
-            for v in &mut engine.b1_in[15 * enc_ch_sz..16 * enc_ch_sz] {
+            for v in &mut engine.b1_in[14 * enc_ch_sz..15 * enc_ch_sz] {
                 *v = 0.5;
             }
 
@@ -457,13 +457,15 @@ impl NpuFlowEngine {
                     let f1x = sample_up2(b0_f1x, x, y) * 2.0;
                     let f1y = sample_up2(b0_f1y, x, y) * 2.0;
 
-                    self.b1_in[14 * hw_hi + p] = sample_up2(b0_msk, x, y);
-                    self.b1_in[16 * hw_hi + p] = f0x;
-                    self.b1_in[17 * hw_hi + p] = f0y;
-                    self.b1_in[18 * hw_hi + p] = f1x;
-                    self.b1_in[19 * hw_hi + p] = f1y;
+                    // Exact RIFE block1 channel layout [28 ch]:
+                    // 0..3=wx0, 3..7=wf0, 7..10=wx1, 10..14=wf1, 14=t(0.5), 15=mask, 16..24=feat(8), 24..28=flow(4)
+                    self.b1_in[15 * hw_hi + p] = sample_up2(b0_msk, x, y);
+                    self.b1_in[24 * hw_hi + p] = f0x;
+                    self.b1_in[25 * hw_hi + p] = f0y;
+                    self.b1_in[26 * hw_hi + p] = f1x;
+                    self.b1_in[27 * hw_hi + p] = f1y;
 
-                    // Bilinear warp coordinates for frame 0
+                    // Bilinear warp coordinates for frame 0 -> [0..3]=wx0, [3..7]=wf0
                     let gx0 = (x as f32 + f0x).clamp(0.0, (ENC_W - 1) as f32 - 1e-4);
                     let gy0 = (y as f32 + f0y).clamp(0.0, (ENC_H - 1) as f32 - 1e-4);
                     let ix0 = gx0 as usize; let iy0 = gy0 as usize;
@@ -478,11 +480,11 @@ impl NpuFlowEngine {
                     }
                     for c in 0..4 {
                         let base = c * hw_hi;
-                        self.b1_in[(6 + c) * hw_hi + p] = self.f_prev[base + i00] * w00 + self.f_prev[base + i00 + 1] * w01
+                        self.b1_in[(3 + c) * hw_hi + p] = self.f_prev[base + i00] * w00 + self.f_prev[base + i00 + 1] * w01
                                                         + self.f_prev[base + i10] * w10 + self.f_prev[base + i10 + 1] * w11;
                     }
 
-                    // Bilinear warp coordinates for frame 1
+                    // Bilinear warp coordinates for frame 1 -> [7..10]=wx1, [10..14]=wf1
                     let gx1 = (x as f32 + f1x).clamp(0.0, (ENC_W - 1) as f32 - 1e-4);
                     let gy1 = (y as f32 + f1y).clamp(0.0, (ENC_H - 1) as f32 - 1e-4);
                     let ix1 = gx1 as usize; let iy1 = gy1 as usize;
@@ -492,7 +494,7 @@ impl NpuFlowEngine {
                     let j00 = iy1 * ENC_W + ix1; let j10 = j00 + ENC_W;
                     for c in 0..3 {
                         let base = c * hw_hi;
-                        self.b1_in[(3 + c) * hw_hi + p] = self.x_curr[base + j00] * v00 + self.x_curr[base + j00 + 1] * v01
+                        self.b1_in[(7 + c) * hw_hi + p] = self.x_curr[base + j00] * v00 + self.x_curr[base + j00 + 1] * v01
                                                         + self.x_curr[base + j10] * v10 + self.x_curr[base + j10 + 1] * v11;
                     }
                     for c in 0..4 {
@@ -502,10 +504,10 @@ impl NpuFlowEngine {
                     }
                 }
             }
-            // Nearest-2x upscale for 8 feat channels (fast!)
+            // Nearest-2x upscale for 8 feat channels -> [16..24]
             for c in 0..8 {
                 let s_base = (5 + c) * hw_mid;
-                let d_base = (20 + c) * hw_hi;
+                let d_base = (16 + c) * hw_hi;
                 for y in 0..ENC_H {
                     let sr = s_base + (y >> 1) * FLOW_W;
                     let dr = d_base + y * ENC_W;
