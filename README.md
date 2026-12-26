@@ -22,10 +22,6 @@
 - **No DLL swaps or injection.** Ally FrameGen runs as a separate overlay and leaves your game files untouched.
 - **Designed for responsive controls.** A short render queue helps limit the delay between input and what you see.
 
-<p align="center">
-  <img src="assets/visuals/02_npu_offload_flow.png" width="820" alt="Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU">
-</p>
-
 ## What you need
 
 - **Windows 11** and an **AMD XDNA 2 NPU**. Tested on the ROG Xbox Ally X with the Ryzen AI Z2 Extreme.
@@ -120,6 +116,12 @@ In *Death Stranding Director’s Cut* on the **ROG Xbox Ally X**, Ally FrameGen 
 </p>
 
 <sub>Ally FrameGen v0.4.3 · FSR 3.1 Quality · 120 Hz VRR · 15-second PresentMon runs with the same camera rotation and save.</sub>
+
+## How it works
+
+<p align="center">
+  <img src="assets/visuals/02_npu_offload_flow.png" width="820" alt="Ally FrameGen moves optical flow off the 13 W iGPU onto the XDNA 2 NPU">
+</p>
 
 ## Common questions
 
