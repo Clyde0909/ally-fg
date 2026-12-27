@@ -628,12 +628,61 @@ fn find_ort_dll(base_dir: &Path) -> String {
     "onnxruntime.dll".to_string()
 }
 
+fn is_vitis_ep_pkg_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("winml.amd.npu") || lower.contains("vitisai")
+}
+
+fn find_vitis_dll_in_dir(dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        dir.join(r"ExecutionProvider\onnxruntime_vitisai_ep.dll"),
+        dir.join("onnxruntime_vitisai_ep.dll"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn query_appx_vitis_ep(all_users: bool) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let cmd = if all_users {
+        "Get-AppxPackage -AllUsers | Where-Object { $_.Name -like '*WinML.AMD.NPU*' -or $_.Name -like '*VitisAI*' } | Sort-Object { [version]$_.Version } -Descending | ForEach-Object { $_.InstallLocation }"
+    } else {
+        "Get-AppxPackage | Where-Object { $_.Name -like '*WinML.AMD.NPU*' -or $_.Name -like '*VitisAI*' } | Sort-Object { [version]$_.Version } -Descending | ForEach-Object { $_.InstallLocation }"
+    };
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let loc = line.trim();
+        if loc.is_empty() {
+            continue;
+        }
+        if let Some(dll) = find_vitis_dll_in_dir(Path::new(loc)) {
+            return Some(dll.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn find_vitis_ep_dll(base_dir: &Path) -> String {
-    let local = base_dir.join("onnxruntime_vitisai_ep.dll");
-    if local.exists() {
+    // 1. Optional explicit override via environment variable
+    if let Ok(env_path) = std::env::var("ALLY_FG_VITIS_EP") {
+        let p = PathBuf::from(env_path.trim());
+        if p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    // 2. Local DLL placed next to ally_fg.exe
+    if let Some(local) = find_vitis_dll_in_dir(base_dir) {
         return local.to_string_lossy().into_owned();
     }
-    // Dynamically discover latest installed Microsoft.WinML.AMD.NPU.EP.Framework* in WindowsApps
+    // 3. Current-user AppxPackage query (works WITHOUT admin rights on Windows 11,
+    //    discovers both Microsoft.WinML.AMD.NPU.* and WindowsWorkload.EP.AMD.VitisAI.*)
+    if let Some(dll) = query_appx_vitis_ep(false) {
+        return dll;
+    }
+    // 4. Direct WindowsApps directory scan (when readable)
     if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
         let mut matches: Vec<PathBuf> = entries
             .flatten()
@@ -641,36 +690,27 @@ fn find_vitis_ep_dll(base_dir: &Path) -> String {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|s| s.starts_with("Microsoft.WinML.AMD.NPU.EP.Framework"))
+                    .map(is_vitis_ep_pkg_name)
                     .unwrap_or(false)
             })
             .collect();
-        matches.sort();
+        // Prefer WinML.AMD.NPU (2.x) over WindowsWorkload.EP.AMD.VitisAI (1.8.x), newest first
+        matches.sort_by(|a, b| {
+            let sa = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let sb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let pa = sa.to_ascii_lowercase().contains("winml.amd.npu");
+            let pb = sb.to_ascii_lowercase().contains("winml.amd.npu");
+            pa.cmp(&pb).then_with(|| sa.cmp(sb))
+        });
         for dir in matches.into_iter().rev() {
-            let dll = dir.join(r"ExecutionProvider\onnxruntime_vitisai_ep.dll");
-            if dll.exists() {
+            if let Some(dll) = find_vitis_dll_in_dir(&dir) {
                 return dll.to_string_lossy().into_owned();
             }
         }
     }
-    // Fallback via Get-AppxPackage (works even when WindowsApps directory listing is restricted)
-    use std::os::windows::process::CommandExt;
-    if let Ok(out) = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-AppxPackage -AllUsers | Where-Object { $_.Name -like '*WinML.AMD.NPU*' } | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !loc.is_empty() {
-            let dll = PathBuf::from(loc).join(r"ExecutionProvider\onnxruntime_vitisai_ep.dll");
-            if dll.exists() {
-                return dll.to_string_lossy().into_owned();
-            }
-        }
+    // 5. AllUsers AppxPackage fallback (when running elevated)
+    if let Some(dll) = query_appx_vitis_ep(true) {
+        return dll;
     }
     r"C:\Program Files\WindowsApps\Microsoft.WinML.AMD.NPU.EP.Framework.2_2.1000.81.0_x64__8wekyb3d8bbwe\ExecutionProvider\onnxruntime_vitisai_ep.dll".to_string()
 }
@@ -2507,5 +2547,13 @@ use_b1=0
         let mut sorted = ORDER.to_vec();
         sorted.sort();
         assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn vitis_ep_pkg_name_matches_winml_and_windowsworkload() {
+        assert!(is_vitis_ep_pkg_name("Microsoft.WinML.AMD.NPU.EP.Framework.2_2.1000.81.0_x64__8wekyb3d8bbwe"));
+        assert!(is_vitis_ep_pkg_name("WindowsWorkload.EP.AMD.VitisAI.Framework.1.8_1.8.80.0_x64__8wekyb3d8bbwe"));
+        assert!(is_vitis_ep_pkg_name("WindowsWorkload.EP.AMD.VitisAI.1.8_1.8.58.0_x64__8wekyb3d8bbwe"));
+        assert!(!is_vitis_ep_pkg_name("Microsoft.WindowsStore_22401.1401.0.0_x64__8wekyb3d8bbwe"));
     }
 }
