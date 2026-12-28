@@ -460,6 +460,7 @@ pub struct NpuFlowEngine {
     pub last_npu_only_ms: f64,
     pub last_cpu_glue_ms: f64,
     primed: u8, // 0=empty, 1=have 1 frame (m1=0=first), 2=steady 3-frame ring
+    static_streak: u32,
     prev_gen: u64,
     prev_frame_id: u64,
 
@@ -551,6 +552,7 @@ impl NpuFlowEngine {
                 last_npu_only_ms: 0.0,
                 last_cpu_glue_ms: 0.0,
                 primed: 0,
+                static_streak: 0,
                 prev_gen: 0,
                 prev_frame_id: 0,
 
@@ -839,21 +841,27 @@ impl NpuFlowEngine {
             }
             let rgb_hist_l1 = hist_sum / 3.0;
 
-            self.last_scene_cut = mean_diff > 0.16
-                || (mean_diff > 0.035 && rgb_hist_l1 > 0.28)
-                || rgb_hist_l1 > 0.42;
-            self.last_is_static = mean_diff < 0.0008;
+            self.last_scene_cut = is_scene_cut(mean_diff, rgb_hist_l1);
+            // Schmitt-trigger static idle threshold:
+            // Strict 0.0008 while active; once confirmed static for >=10 frames, tolerate tiny <=0.0035
+            // DWM/MPO taskbar tint flickers while keeping x_prev anchored so real slow motion still
+            // accumulates >= 0.0035 within 2-4 frames and wakes immediately!
+            let static_thr = if self.static_streak >= 10 { 0.0035 } else { 0.0008 };
+            self.last_is_static = !self.last_scene_cut && mean_diff < static_thr;
             if self.last_is_static {
+                self.static_streak = self.static_streak.saturating_add(1);
                 self.last_pair_a = self.prev_frame_id;
                 self.last_pair_b = frame_id;
                 self.last_npu_only_ms = 0.0;
                 self.last_cpu_glue_ms = 0.0;
                 return Ok(true);
             }
+            self.static_streak = 0;
         } else {
             self.last_scene_cut = false;
             self.last_is_static = false;
             self.last_mean_diff = 0.0;
+            self.static_streak = 0;
         }
 
         // 1. v4_enc on current frame (1x per real frame, cached across ring; NO f2 tensor!)
@@ -1049,6 +1057,7 @@ impl NpuFlowEngine {
     pub fn process_frame(&mut self, gen: u64, frame_id: u64, bgra: &[u8], row_pitch: usize) -> Result<bool, String> {
         if gen != self.prev_gen {
             self.primed = 0;
+            self.static_streak = 0;
             self.prev_gen = gen;
             self.prev_frame_id = 0;
         } else if self.primed >= 1 && frame_id <= self.prev_frame_id {
@@ -1061,6 +1070,7 @@ impl NpuFlowEngine {
     pub fn process_raw_planar(&mut self, gen: u64, frame_id: u64, rgb_chw: &[f32]) -> Result<bool, String> {
         if gen != self.prev_gen {
             self.primed = 0;
+            self.static_streak = 0;
             self.prev_gen = gen;
             self.prev_frame_id = 0;
         }
@@ -1084,9 +1094,30 @@ impl Drop for NpuFlowEngine {
     }
 }
 
+/// Scene-cut detector combining mean RGB SAD and 16-bin histogram L1.
+/// Requires mean_diff > 0.025 on the histogram-only clause so flat solid-color wallpapers
+/// shifting 1/255 across a 1/16 bin boundary never false-trigger a scene cut!
+#[inline]
+pub fn is_scene_cut(mean_diff: f32, rgb_hist_l1: f32) -> bool {
+    mean_diff > 0.16
+        || (mean_diff > 0.035 && rgb_hist_l1 > 0.28)
+        || (mean_diff > 0.025 && rgb_hist_l1 > 0.42)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_cut_ignores_bin_boundary_dwm_flicker_but_catches_menu_cuts() {
+        // Tiny 0.0027 DWM tint flicker crossing a 1/16 histogram bin boundary -> NOT a scene cut!
+        assert!(!is_scene_cut(0.0027, 0.85));
+        // Real fast whip pan in Death Stranding (high SAD, low histogram shift) -> NOT a scene cut!
+        assert!(!is_scene_cut(0.11, 0.18));
+        // Real dark menu open / scene cut -> detected immediately!
+        assert!(is_scene_cut(0.045, 0.45));
+        assert!(is_scene_cut(0.20, 0.10));
+    }
 
     #[test]
     fn bilinear_up2_preserves_constant_and_linear_ramp() {
