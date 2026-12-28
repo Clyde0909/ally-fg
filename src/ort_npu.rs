@@ -454,6 +454,7 @@ pub struct NpuFlowEngine {
     pub out_pack_f16: Vec<u16>,
     pub last_scene_cut: bool,
     pub last_is_static: bool,
+    pub last_mean_diff: f32,
     pub last_pair_a: u64,
     pub last_pair_b: u64,
     pub last_npu_only_ms: f64,
@@ -544,6 +545,7 @@ impl NpuFlowEngine {
                 out_pack_f16: vec![0; OUT_PACK_LEN],
                 last_scene_cut: false,
                 last_is_static: false,
+                last_mean_diff: 0.0,
                 last_pair_a: 0,
                 last_pair_b: 0,
                 last_npu_only_ms: 0.0,
@@ -827,6 +829,7 @@ impl NpuFlowEngine {
                 p += 17;
             }
             let mean_diff = sad / ((cnt * 3).max(1) as f32);
+            self.last_mean_diff = mean_diff;
             let inv_cnt = 1.0f32 / (cnt.max(1) as f32);
             let mut hist_sum = 0.0f32;
             for ch in 0..3 {
@@ -850,6 +853,7 @@ impl NpuFlowEngine {
         } else {
             self.last_scene_cut = false;
             self.last_is_static = false;
+            self.last_mean_diff = 0.0;
         }
 
         // 1. v4_enc on current frame (1x per real frame, cached across ring; NO f2 tensor!)

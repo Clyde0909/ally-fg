@@ -365,6 +365,7 @@ struct NpuResult {
     ready: bool,
     scene_cut: bool,
     is_static: bool,
+    mean_diff: f32,
     bgra_recycled: Vec<u8>,
     out_pack: Vec<u16>,
     npu_ms: f64,
@@ -519,6 +520,22 @@ fn load_cfg(mode_idx: &mut i32, show_graph: &mut bool, show_fps: &mut i32) {
             }
         }
     }
+}
+
+/// Leaky-bucket hysteresis filter for desktop/pause 30 Hz idle throttling:
+/// Invisible Windows 11 DWM/MPO taskbar tint flickers (1–3 frames of ~0.0027 SAD followed by
+/// dozens of 0.0000 static frames) never push `score` to 8, keeping idle 30/30 rock-solid.
+/// Real game/video motion (>= 0.015 SAD jumps to 8 on frame 1; sustained micro-motion adds +2
+/// vs -1 per static frame) wakes full-speed FG immediately and stays awake even at 50% duty cycle.
+fn update_idle_motion_score(score: &mut u8, is_static: bool, mean_diff: f32) -> bool {
+    if is_static {
+        *score = score.saturating_sub(1);
+    } else if mean_diff >= 0.015 {
+        *score = 8;
+    } else {
+        *score = (*score + 2).min(8);
+    }
+    *score == 0
 }
 
 fn show_msg_box(title: &str, msg: &str, is_error: bool) {
@@ -774,6 +791,7 @@ fn main() {
                 ready,
                 scene_cut: npu.last_scene_cut,
                 is_static: npu.last_is_static,
+                mean_diff: npu.last_mean_diff,
                 bgra_recycled: bgra,
                 out_pack: pack_buf,
                 npu_ms,
@@ -1025,6 +1043,7 @@ fn main() {
     let mut has_uploaded_flow: bool = false;
     let mut is_idle_static: bool = false;
     let mut static_since: Option<Instant> = None;
+    let mut idle_motion_score: u8 = 0;
 
     let mut lat_log_t = Instant::now();
     let mut scene_age_sum: f64 = 0.0;
@@ -1554,12 +1573,21 @@ fn main() {
                 }
 
                 if res.gen == capture_gen && res.ready {
-                    is_idle_static = res.is_static;
-                    if res.is_static { static_since.get_or_insert_with(Instant::now); } else { static_since = None; }
+                    let prev_idle = is_idle_static;
+                    let at_zero = update_idle_motion_score(&mut idle_motion_score, res.is_static, res.mean_diff);
+                    let treat_as_static = if prev_idle {
+                        // Once idle, stay idle until leaky-bucket reaches full wakeup (8)
+                        idle_motion_score < 8
+                    } else {
+                        // While active, enter idle as soon as score drains to 0
+                        at_zero
+                    };
+                    is_idle_static = treat_as_static;
+                    if treat_as_static { static_since.get_or_insert_with(Instant::now); } else { static_since = None; }
                     let find_slot = |gid: u64, fid: u64| -> Option<usize> {
                         (0..RING_N).find(|&s| ring_gen[s] == gid && ring_id[s] == fid && fid > 0)
                     };
-                    if res.is_static {
+                    if treat_as_static {
                         if let Some(sb) = find_slot(res.gen, res.pair_b) {
                             if ring_qpc_s[sb] >= fallback_qpc {
                                 fallback_slot = sb;
@@ -2048,6 +2076,40 @@ mod tests {
             let bc = compile_shader(entry, target);
             assert!(bc.len() > 64, "Shader {name} bytecode unexpectedly small");
         }
+    }
+
+    #[test]
+    fn static_idle_ignores_isolated_desktop_pulses_but_wakes_on_real_motion() {
+        let mut score: u8 = 0;
+        // Repeated 3-frame DWM/MPO taskbar flickers (0.0027 SAD) separated by 10 static frames never reach 8!
+        for _ in 0..5 {
+            for _ in 0..3 {
+                update_idle_motion_score(&mut score, false, 0.0027);
+                assert!(score < 8, "3-frame DWM flicker must not break idle (score={score})");
+            }
+            for _ in 0..10 {
+                update_idle_motion_score(&mut score, true, 0.0);
+            }
+            assert_eq!(score, 0);
+        }
+        // Sustained slow micro-motion (4 consecutive frames) reaches 8 -> wakes up!
+        for _ in 0..4 {
+            update_idle_motion_score(&mut score, false, 0.003);
+        }
+        assert_eq!(score, 8);
+        // Alternating 50% duty-cycle game motion (M, S, M, S...) climbs to 8 and stays awake!
+        score = 0;
+        for _ in 0..8 {
+            update_idle_motion_score(&mut score, false, 0.003);
+            update_idle_motion_score(&mut score, true, 0.0);
+        }
+        assert!(score >= 7);
+        update_idle_motion_score(&mut score, false, 0.003);
+        assert_eq!(score, 8);
+        // Large real change (>= 0.015 SAD) wakes on frame 1!
+        score = 0;
+        update_idle_motion_score(&mut score, false, 0.018);
+        assert_eq!(score, 8);
     }
 
     #[test]
