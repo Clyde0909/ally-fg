@@ -2,9 +2,10 @@
 
 mod ort_npu;
 
-use ort_npu::{NpuFlowEngine, ENC_H, ENC_W, FLOW_H, FLOW_W};
+use ort_npu::{NpuFlowEngine, DUALPYR_MODEL_FILES, ENC_H, ENC_W, OUT_H, OUT_HW, OUT_PACK_LEN, OUT_W};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -15,7 +16,9 @@ use windows::Win32::Foundation::{
     POINT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -40,463 +43,53 @@ use windows::Win32::UI::Input::XboxController::{
     XINPUT_VIBRATION,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_RELEASES_URL: &str = "https://github.com/sdil87/ally-fg/releases";
+
 const WM_TRAYICON: u32 = WM_APP + 1;
+const IDM_TRAY_VERSION: usize = 100;
 const IDM_TRAY_TOGGLE: usize = 101;
 const IDM_TRAY_MENU: usize = 102;
 const IDM_TRAY_QUIT: usize = 103;
 const IDM_TRAY_BOOT: usize = 104;
+const IDM_TRAY_GITHUB: usize = 105;
 
 static AUTOSTART_STATE: AtomicBool = AtomicBool::new(false);
-static USE_BLOCK1: AtomicBool = AtomicBool::new(true);
-static PENDING_ACTION: AtomicU32 = AtomicU32::new(0); // 1=toggle, 2=2x, 3=3x, 4=quit, 5=split, 6=menu, 7=autostart
+static PENDING_ACTION: AtomicU32 = AtomicU32::new(0);
 
-const HLSL_SRC: &str = r#"
-Texture2D t0 : register(t0);
-Texture2D t1 : register(t1);
-Texture2D<float4> tFlow : register(t2);
-Texture2D<float> tMask : register(t3);
-Texture2D td0 : register(t4);
-Texture2D td1 : register(t5);
-SamplerState samp : register(s0);
+const HLSL_SRC: &str = include_str!("shaders_dualpyr.hlsl");
 
-cbuffer Params : register(b0) {
-    float2 uRes;
-    int uMode;
-    int uShowFps;
-    int uRealFps;
-    int uOutFps;
-    float uAlpha;
-    int uModeIdx; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
-    int uSplit;
-    int uMenuOpen;
-    int uMenuSel;
-    int uFlags; // bit0=block1, bit1=fg_on, bit3=show_graph, bit4=autostart_on
-    float4 uGraph[16]; // 64 recent frametime samples in ms
-};
-
-struct VSOut {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
-};
-
-VSOut vs_main(uint id : SV_VertexID) {
-    // Single oversized fullscreen triangle (Draw(3,0)): eliminates diagonal 2x2 quad overshading!
-    VSOut o;
-    float2 uv = float2((id << 1) & 2, id & 2);
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    o.uv  = uv;
-    return o;
+fn to_wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-float4 ps_downscale(VSOut i) : SV_TARGET {
-    // 4-tap box antialiasing filter so thin lines/wires survive downscale to 384x224!
-    float2 d = float2(0.25 / 384.0, 0.25 / 224.0);
-    float4 c = t0.Sample(samp, i.uv + float2(-d.x, -d.y))
-             + t0.Sample(samp, i.uv + float2( d.x, -d.y))
-             + t0.Sample(samp, i.uv + float2(-d.x,  d.y))
-             + t0.Sample(samp, i.uv + float2( d.x,  d.y));
-    return c * 0.25;
+fn parse_app_version(s: &str) -> [i32; 4] {
+    let core = s.split('-').next().unwrap_or(s);
+    let mut parts = core.split('.');
+    let maj = parts.next().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0).clamp(0, 99);
+    let min = parts.next().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0).clamp(0, 99);
+    let pat = parts.next().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0).clamp(0, 99);
+    [maj, min, pat, 0]
 }
 
-static const uint GLYPHS[33] = {
-    31599u, 29850u, 29671u, 31207u, 18925u, // 0-4
-    31183u, 31695u,  9511u, 31727u, 31215u, // 5-9
-     4772u,     0u, 23530u, 15083u, 15211u, // / SP A B D
-    29391u,  4815u, 31567u, 29847u, 29257u, // E F G I L
-    23421u, 23407u, 31599u,  5103u, 31183u, // M N O P S
-     9367u, 31597u, 23213u,  1040u,  1488u, // T U X : +
-     5393u, 23533u, 23275u                  // > H R
-};
-
-bool sample_glyph(int g, int cx, int cy) {
-    if (g < 0 || g > 32 || cx < 0 || cx >= 3 || cy < 0 || cy >= 5) return false;
-    uint bit = uint(cy * 3 + cx);
-    return ((GLYPHS[g] >> bit) & 1u) != 0u;
+fn open_github_releases() {
+    let url = to_wide_str(GITHUB_RELEASES_URL);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
-
-int menu_char(int row, int col) {
-    // 6 rows: MODE / SPLIT / GRAPH / FPS / BOOT / FG
-    if (col == 0) return (row == uMenuSel) ? 30 : 11;
-    if (col == 1) return 11;
-    int fg = (uFlags & 2);
-    int gr = (uFlags & 8);
-    int au = (uFlags & 16);
-    if (row == 0) { // MODE : 2X / 3X / 4X / A60 / A72 / A90 / A120
-        static const int L[7] = {20, 22, 14, 15, 11, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (uModeIdx == 0) { if (col == 9) return 2; if (col == 10) return 27; return 11; }
-        if (uModeIdx == 1) { if (col == 9) return 3; if (col == 10) return 27; return 11; }
-        if (uModeIdx == 5) { if (col == 9) return 4; if (col == 10) return 27; return 11; }
-        if (uModeIdx == 6) { if (col == 9) return 12; if (col == 10) return 6; if (col == 11) return 0; return 11; }
-        if (uModeIdx == 2) { if (col == 9) return 12; if (col == 10) return 7; if (col == 11) return 2; return 11; }
-        if (uModeIdx == 3) { if (col == 9) return 12; if (col == 10) return 9; if (col == 11) return 0; return 11; }
-        if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
-        return 11;
-    }
-    if (row == 1) { // SPLIT: OFF / ON
-        static const int L[7] = {24, 23, 19, 18, 25, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (uSplit != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    if (row == 2) { // GRAPH: ON / OFF
-        static const int L[7] = {17, 32, 12, 23, 31, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (gr != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    if (row == 3) { // FPS  : ON / OFF
-        static const int L[7] = {16, 23, 24, 11, 11, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (uShowFps != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    if (row == 4) { // BOOT : ON / OFF
-        static const int L[7] = {13, 22, 22, 25, 11, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (au != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    if (row == 5) { // FG   : ON / OFF
-        static const int L[7] = {16, 17, 11, 11, 11, 28, 11};
-        if (col < 9) return L[col - 2];
-        if (col == 9) return 22;
-        if (fg != 0) { return (col == 10) ? 21 : 11; }
-        return (col == 10 || col == 11) ? 16 : 11;
-    }
-    return 11;
-}
-
-float3 draw_menu_hud(float3 base, float2 pos) {
-    int mx = int(pos.x) - 14;
-    int my = int(pos.y) - 52;
-    if (mx < 0 || my < 0 || mx >= 196 || my >= 167) return base;
-
-    bool border = (mx == 0 || my == 0 || mx == 195 || my == 166);
-    float3 bg = border ? float3(0.28, 0.72, 0.95) : float3(0.03, 0.04, 0.07);
-    float3 col = lerp(base, bg, border ? 0.90 : 0.80);
-
-    int ry = my - 10;
-    if (ry < 0 || ry >= 150) return col;
-    int row = ry / 25;
-    int ly = ry - row * 25;
-    if (row == uMenuSel) {
-        col = lerp(col, float3(0.10, 0.36, 0.52), 0.55);
-    }
-    int tx = mx - 10;
-    int ty = ly - 5;
-    if (tx < 0 || ty < 0 || ty >= 15) return col;
-    int slot = tx / 12;
-    int lx = tx - slot * 12;
-    if (slot < 0 || slot >= 14 || lx >= 9) return col;
-    int g = menu_char(row, slot);
-    if (sample_glyph(g, lx / 3, ty / 3)) {
-        float3 fg = (row == uMenuSel) ? float3(0.40, 1.0, 0.70) : float3(0.90, 0.93, 0.97);
-        if (slot >= 9) fg = (row == uMenuSel) ? float3(1.0, 0.95, 0.35) : float3(0.35, 0.85, 1.0);
-        return fg;
-    }
-    return col;
-}
-
-// SteamOS Gamescope-style live frametime graph (64 samples, 0..33ms) next to FPS pill!
-float3 draw_frametime_graph(float3 base, float2 pos) {
-    int gx = int(pos.x) - 146;
-    int gy = int(pos.y) - 14;
-    if (gx < 0 || gy < 0 || gx >= 134 || gy >= 31) return base;
-
-    bool border = (gx == 0 || gy == 0 || gx == 133 || gy == 30);
-    float3 bg = border ? float3(0.20, 0.24, 0.30) : float3(0.03, 0.04, 0.06);
-    float3 col = lerp(base, bg, border ? 0.85 : 0.72);
-
-    int ix = gx - 3;
-    int iy = 28 - gy; // 0 = bottom (0ms), 26 = top (33ms)
-    if (ix < 0 || ix >= 128 || iy < 0 || iy > 26) return col;
-
-    // Subtle horizontal guide lines at 8.3ms (120 FPS) and 16.7ms (60 FPS)
-    if (iy == 7 || iy == 13) {
-        col = lerp(col, float3(0.25, 0.30, 0.38), 0.55);
-    }
-
-    int idx = ix / 2; // 0..63
-    float4 v = uGraph[idx >> 2];
-    int lane = idx & 3;
-    float ft = (lane == 0) ? v.x : ((lane == 1) ? v.y : ((lane == 2) ? v.z : v.w));
-    int h = int(clamp(ft / 33.3, 0.0, 1.0) * 25.0);
-
-    // Adaptive color relative to current output FPS (green = steady pacing, yellow = mild jitter, red = real spike!)
-    float target_ft = 1000.0 / float(max(uOutFps, 24));
-    float3 bar_col = (ft <= target_ft * 1.25) ? float3(0.22, 0.95, 0.45)
-                   : ((ft <= target_ft * 1.55) ? float3(1.0, 0.85, 0.20) : float3(1.0, 0.30, 0.25));
-    if (iy == h || iy == h - 1) {
-        return bar_col;
-    }
-    if (iy < h) {
-        return lerp(col, bar_col, 0.28);
-    }
-    return col;
-}
-
-float3 draw_fps_hud(float3 base, float2 pos) {
-    int bx = int(pos.x) - 14;
-    int by = int(pos.y) - 14;
-    if (bx < 0 || by < 0 || bx >= 126 || by >= 31) return base;
-
-    // Dark semi-transparent pill with 1px subtle border
-    bool border = (bx == 0 || by == 0 || bx == 125 || by == 30);
-    float3 bg = border ? float3(0.20, 0.24, 0.30) : float3(0.03, 0.04, 0.06);
-    float3 col = lerp(base, bg, border ? 0.85 : 0.72);
-
-    int tx = bx - 9;
-    int ty = by - 8;
-    if (tx < 0 || ty < 0 || ty >= 15) return col;
-
-    int slot = tx / 12;
-    int lx = tx - slot * 12;
-    if (slot < 0 || slot >= 9 || lx >= 9) return col;
-    int gx = lx / 3;
-    int gy = ty / 3;
-
-    int r = clamp(uRealFps, 0, 999);
-    int o = clamp(uOutFps, 0, 999);
-
-    int glyph = -1;
-    float3 fg = float3(0.95, 0.97, 1.0);
-    if (slot == 0) {
-        if (r >= 100) glyph = (r / 100) % 10;
-    } else if (slot == 1) {
-        if (r >= 10) glyph = (r / 10) % 10;
-    } else if (slot == 2) {
-        glyph = r % 10;
-    } else if (slot == 4) {
-        glyph = 10; // '/'
-        fg = float3(0.35, 0.82, 1.0);
-    } else if (slot == 6) {
-        glyph = (o >= 100) ? ((o / 100) % 10) : ((o >= 10) ? ((o / 10) % 10) : (o % 10));
-        fg = float3(0.25, 1.0, 0.45);
-    } else if (slot == 7) {
-        if (o >= 100) glyph = (o / 10) % 10;
-        else if (o >= 10) glyph = o % 10;
-        fg = float3(0.25, 1.0, 0.45);
-    } else if (slot == 8) {
-        if (o >= 100) glyph = o % 10;
-        fg = float3(0.25, 1.0, 0.45);
-    }
-
-    if (sample_glyph(glyph, gx, gy)) {
-        return fg;
-    }
-    return col;
-}
-
-float color_err(float3 a, float3 b) {
-    float3 d = abs(a - b);
-    return dot(d, float3(0.30, 0.59, 0.11));
-}
-
-// Joint Bilateral Edge-Aware Flow Upsample (full 384x224 flow texels!)
-float4 sample_flow_bilateral(float2 uv, float3 center_col) {
-    float2 df = float2(1.0 / 384.0, 1.0 / 224.0);
-    float4 fl_c = tFlow.Sample(samp, uv);
-    float4 acc = fl_c;
-    float wsum = 1.0;
-
-    static const float2 N4[4] = {
-        float2( 1.0,  0.0), float2(-1.0,  0.0),
-        float2( 0.0,  1.0), float2( 0.0, -1.0)
-    };
-    [unroll]
-    for (int k = 0; k < 4; k++) {
-        float2 nuv = saturate(uv + N4[k] * df);
-        float3 ncol = t1.Sample(samp, nuv).rgb;
-        float w = exp(-color_err(center_col, ncol) * 28.0);
-        acc += tFlow.Sample(samp, nuv) * w;
-        wsum += w;
-    }
-    return acc / wsum;
-}
-
-// Ultra-lightweight 1-fetch pixel shader for Real Frame A (uMode==2) or B (uMode==1)
-float4 ps_copy(VSOut i) : SV_TARGET {
-    bool use_t0 = (uMode == 2);
-    float3 out_col = use_t0 ? t0.Sample(samp, i.uv).rgb : t1.Sample(samp, i.uv).rgb;
-    if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
-        out_col = float3(0.20, 0.90, 1.0);
-    }
-    if (i.pos.x < 286.0 && i.pos.y < 275.0) {
-        if (uShowFps != 0) { out_col = draw_fps_hud(out_col, i.pos.xy); }
-        if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, i.pos.xy); }
-        if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, i.pos.xy); }
-    }
-    return float4(out_col, 1.0);
-}
-
-struct RefineOut {
-    float4 flow : SV_TARGET0;
-    float  mask : SV_TARGET1;
-};
-
-// Runs ONCE per real game frame at 480x270 (~0.08ms GPU, ZERO branches, ZERO patchwork seams!):
-// Native BF16 flow is already 12x cleaner than INT8, so we NEVER jump between neighbor vectors
-// (eliminates torn patchwork on walls/pipes), and ONLY apply a smooth static-pixel blend for HUD/crosshair.
-RefineOut ps_refine_flow(VSOut i) {
-    float4 fl = tFlow.SampleLevel(samp, i.uv, 0);
-    float  m  = tMask.SampleLevel(samp, i.uv, 0);
-
-    float e_fl = color_err(
-        t0.SampleLevel(samp, saturate(i.uv + fl.xy), 0).rgb,
-        t1.SampleLevel(samp, saturate(i.uv + fl.zw), 0).rgb
-    );
-    float e_z = color_err(
-        t0.SampleLevel(samp, i.uv, 0).rgb,
-        t1.SampleLevel(samp, i.uv, 0).rgb
-    );
-    float static_w = saturate((e_fl - (e_z + 0.04)) / 0.06) * saturate((0.025 - e_z) / 0.02);
-
-    RefineOut o;
-    o.flow = fl * (1.0 - static_w);
-    o.mask = lerp(m, 0.5, static_w);
-    return o;
-}
-
-float4 ps_warp(VSOut i) : SV_TARGET {
-    float3 out_col;
-    bool fg_on = (uFlags & 2) != 0;
-    bool raw_side = (!fg_on) || (uMode == 1) || (uSplit != 0 && i.uv.x > 0.5);
-
-    if (raw_side) {
-        out_col = t1.Sample(samp, i.uv).rgb;
-    } else if (uMode == 3) {
-        // Low-latency forward extrapolation from latest real frame t1 (zero 1-frame interpolation buffer!)
-        min16float4 fl0 = (min16float4)tFlow.Sample(samp, i.uv);
-        float2 uv_mid = saturate(i.uv + float2(fl0.xy) * uAlpha);
-        float2 fl_b = tFlow.Sample(samp, uv_mid).xy;
-        float2 uv_ext = i.uv + fl_b * (uAlpha * 2.0);
-        float2 oob = max(max(-uv_ext, uv_ext - 1.0), 0.0) * uRes;
-        float v_ext = 1.0 - smoothstep(0.0, 4.0, max(oob.x, oob.y));
-        float3 c_ext = t1.Sample(samp, saturate(uv_ext)).rgb;
-        float3 raw1_f = t1.Sample(samp, i.uv).rgb;
-        float fb_err = length((float2(fl0.xy) + float2(fl0.zw)) * uRes);
-        float disocc = smoothstep(8.0, 24.0, fb_err);
-        out_col = lerp(raw1_f, c_ext, v_ext * (1.0 - disocc * 0.65));
-
-        // 1:1 thin static HUD / crosshair lock (same universal high-freq check)
-        min16float3 raw1 = (min16float3)raw1_f;
-        min16float3 d1_c = (min16float3)td1.SampleLevel(samp, i.uv, 0).rgb;
-        min16float3 rhf_v = abs(raw1 - d1_c);
-        min16float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * min16float(0.3333333);
-        if (raw_hf > min16float(0.06)) {
-            min16float3 raw0 = (min16float3)t0.SampleLevel(samp, i.uv, 0).rgb;
-            min16float3 re_v = abs(raw0 - raw1);
-            min16float raw_err = (re_v.r + re_v.g + re_v.b) * min16float(0.3333333);
-            min16float3 wd_v = abs((min16float3)out_col - raw1);
-            min16float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * min16float(0.3333333);
-            min16float hud_w = saturate((min16float(0.05) - raw_err) * min16float(28.5))
-                             * saturate((raw_hf - min16float(0.06)) * min16float(12.5))
-                             * saturate((warp_diff - min16float(0.04)) * min16float(16.6));
-            out_col = lerp(out_col, float3(raw1), float(hud_w));
-        }
-    } else {
-        // Ultra-lean 4-fetch warp using pre-refined 384x224 flow & mask + native RDNA 3.5 FP16 (min16float)!
-        min16float4 fl = (min16float4)tFlow.Sample(samp, i.uv);
-        min16float  m  = (min16float)tMask.Sample(samp, i.uv);
-        min16float  a  = (min16float)uAlpha;
-
-        float2 uv0 = i.uv + float2(fl.xy) * (uAlpha * 2.0);
-        float2 uv1 = i.uv + float2(fl.zw) * ((1.0 - uAlpha) * 2.0);
-
-        // Soft screen-edge validity fade (eliminates border pixel smearing on fast 75px/frame pans, 0 extra fetches!)
-        float2 oob0 = max(max(-uv0, uv0 - 1.0), 0.0) * uRes;
-        float2 oob1 = max(max(-uv1, uv1 - 1.0), 0.0) * uRes;
-        min16float v0 = min16float(1.0) - smoothstep(min16float(0.0), min16float(2.0), (min16float)max(oob0.x, oob0.y));
-        min16float v1 = min16float(1.0) - smoothstep(min16float(0.0), min16float(2.0), (min16float)max(oob1.x, oob1.y));
-
-        min16float3 best_c0 = (min16float3)t0.Sample(samp, saturate(uv0)).rgb;
-        min16float3 best_c1 = (min16float3)t1.Sample(samp, saturate(uv1)).rgb;
-        min16float3 d = abs(best_c0 - best_c1);
-        min16float best_err = (d.r + d.g + d.b) * min16float(0.3333333);
-
-        // Anti-Ghosting / Disocclusion Confidence (packed FP16 ALU, zero extra texture fetches!)
-        min16float fb_err = (min16float)length((float2(fl.xy) + float2(fl.zw)) * uRes);
-        min16float m_alpha = saturate(m + (min16float(0.5) - a));
-        min16float ghost_w = max(smoothstep(min16float(0.08), min16float(0.22), best_err),
-                                 smoothstep(min16float(6.0), min16float(18.0), fb_err) * min16float(0.75));
-        min16float sharp_m = smoothstep(min16float(0.32), min16float(0.68), m_alpha);
-        min16float final_m = lerp(m_alpha, sharp_m, ghost_w);
-
-        // 1. Universal thin static HUD / crosshair ghost-copy killer (only runs on ~5% mismatched pixels!):
-        // Static at source (|t0(uv)-t1(uv)| small) AND high-freq vs 384x224 L2-cached td -> unmistakable thin HUD/crosshair!
-        if (best_err > min16float(0.06)) {
-            float2 suv0 = saturate(uv0);
-            float2 suv1 = saturate(uv1);
-            min16float3 s0_t1 = (min16float3)t1.SampleLevel(samp, suv0, 0).rgb;
-            min16float3 s1_t0 = (min16float3)t0.SampleLevel(samp, suv1, 0).rgb;
-            min16float3 d0_0  = (min16float3)td0.SampleLevel(samp, suv0, 0).rgb;
-            min16float3 d1_1  = (min16float3)td1.SampleLevel(samp, suv1, 0).rgb;
-            min16float3 da0 = abs(best_c0 - s0_t1);
-            min16float3 da1 = abs(best_c1 - s1_t0);
-            min16float3 dh0 = abs(best_c0 - d0_0);
-            min16float3 dh1 = abs(best_c1 - d1_1);
-            min16float e_at_0 = (da0.r + da0.g + da0.b) * min16float(0.3333333);
-            min16float e_at_1 = (da1.r + da1.g + da1.b) * min16float(0.3333333);
-            min16float hf0 = (dh0.r + dh0.g + dh0.b) * min16float(0.3333333);
-            min16float hf1 = (dh1.r + dh1.g + dh1.b) * min16float(0.3333333);
-            min16float err_gate = saturate((best_err - min16float(0.06)) * min16float(20.0));
-            min16float is_hud_0 = saturate((min16float(0.06) - e_at_0) * min16float(25.0)) * saturate((hf0 - min16float(0.06)) * min16float(12.5)) * err_gate;
-            min16float is_hud_1 = saturate((min16float(0.06) - e_at_1) * min16float(25.0)) * saturate((hf1 - min16float(0.06)) * min16float(12.5)) * err_gate;
-            v0 *= (min16float(1.0) - is_hud_0);
-            v1 *= (min16float(1.0) - is_hud_1);
-        }
-
-        // Apply screen-edge & HUD-ghost validity weights (if one source is off-screen or hit a static HUD ghost, favor the clean source)
-        min16float w0 = final_m * v0;
-        min16float w1 = (min16float(1.0) - final_m) * v1;
-        min16float wsum = w0 + w1;
-        min16float vsum = v0 + v1;
-        if (wsum > min16float(0.01)) {
-            final_m = w0 / wsum;
-        } else if (vsum > min16float(0.01)) {
-            final_m = v0 / vsum;
-        }
-        out_col = float3(lerp(best_c1, best_c0, final_m));
-
-        // 2. Universal 1:1 thin static HUD / 1-2px crosshair lock (zero hardcoded coordinates!)
-        min16float3 raw1 = (min16float3)t1.SampleLevel(samp, i.uv, 0).rgb;
-        min16float3 d1_c = (min16float3)td1.SampleLevel(samp, i.uv, 0).rgb;
-        min16float3 rhf_v = abs(raw1 - d1_c);
-        min16float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * min16float(0.3333333);
-        if (raw_hf > min16float(0.06)) {
-            min16float3 raw0 = (min16float3)t0.SampleLevel(samp, i.uv, 0).rgb;
-            min16float3 re_v = abs(raw0 - raw1);
-            min16float raw_err = (re_v.r + re_v.g + re_v.b) * min16float(0.3333333);
-            min16float3 wd_v = abs((min16float3)out_col - raw1);
-            min16float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * min16float(0.3333333);
-            min16float hud_w = saturate((min16float(0.05) - raw_err) * min16float(28.5))
-                             * saturate((raw_hf - min16float(0.06)) * min16float(12.5))
-                             * saturate((warp_diff - min16float(0.04)) * min16float(16.6));
-            out_col = lerp(out_col, float3(raw1), float(hud_w));
-        }
-    }
-
-    // Crisp 2px vertical divider line in Split-Screen Comparison Mode (Left=Ally FrameGen, Right=RAW)
-    if (uSplit != 0 && abs(i.pos.x - uRes.x * 0.5) < 1.5) {
-        out_col = float3(0.20, 0.90, 1.0);
-    }
-    if (i.pos.x < 286.0 && i.pos.y < 275.0) {
-        if (uShowFps != 0) { out_col = draw_fps_hud(out_col, i.pos.xy); }
-        if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, i.pos.xy); }
-        if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, i.pos.xy); }
-    }
-    return float4(out_col, 1.0);
-}
-"#;
 
 #[repr(C)]
 struct ParamsCB {
@@ -511,12 +104,13 @@ struct ParamsCB {
     menu_open: i32,
     menu_sel: i32,
     flags: i32,
+    ver: [i32; 4],
     graph: [f32; 64],
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize), // 100% touch-through & click-through!
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             SetCursor(None);
@@ -528,10 +122,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 PENDING_ACTION.store(1, Ordering::Relaxed);
             } else if ev == WM_RBUTTONUP {
                 if let Ok(hmenu) = CreatePopupMenu() {
+                    let ver_hdr = to_wide_str(&format!("Ally FrameGen v{APP_VERSION}"));
+                    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_TRAY_VERSION, PCWSTR(ver_hdr.as_ptr()));
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_TOGGLE, w!("Toggle FG (Alt+PgUp / View+R3)"));
                     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_MENU, w!("Open Menu (Alt+PgDn / View+Menu)"));
                     let boot_flags = MF_STRING | if AUTOSTART_STATE.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
                     let _ = AppendMenuW(hmenu, boot_flags, IDM_TRAY_BOOT, w!("Start at Windows Boot"));
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_GITHUB, w!("Check for Updates (GitHub)..."));
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_QUIT, w!("Quit Ally FrameGen"));
                     let mut pt = POINT::default();
@@ -548,8 +147,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let id = wparam.0 as u32;
             let action = match id {
                 1..=6 => id,
-                11 => 1, // Alt+PageUp = Toggle FG
-                16 => 6, // Alt+PageDown = In-game Menu
+                11 => 1,
+                16 => 6,
                 _ => 0,
             };
             if action != 0 {
@@ -562,6 +161,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 IDM_TRAY_TOGGLE => PENDING_ACTION.store(1, Ordering::Relaxed),
                 IDM_TRAY_MENU => PENDING_ACTION.store(6, Ordering::Relaxed),
                 IDM_TRAY_BOOT => PENDING_ACTION.store(7, Ordering::Relaxed),
+                IDM_TRAY_GITHUB => PENDING_ACTION.store(8, Ordering::Relaxed),
                 IDM_TRAY_QUIT => PENDING_ACTION.store(4, Ordering::Relaxed),
                 _ => {}
             }
@@ -591,7 +191,7 @@ fn add_tray_icon(hwnd: HWND) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = load_app_icon();
-        let tip: Vec<u16> = "Ally FrameGen (XDNA 2) - Alt+PgUp / Alt+PgDn".encode_utf16().collect();
+        let tip: Vec<u16> = format!("Ally FrameGen v{APP_VERSION} (XDNA 2) - Alt+PgUp / Alt+PgDn").encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -655,9 +255,7 @@ fn query_appx_vitis_ep(all_users: bool) -> Option<String> {
         .ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let loc = line.trim();
-        if loc.is_empty() {
-            continue;
-        }
+        if loc.is_empty() { continue; }
         if let Some(dll) = find_vitis_dll_in_dir(Path::new(loc)) {
             return Some(dll.to_string_lossy().into_owned());
         }
@@ -666,35 +264,24 @@ fn query_appx_vitis_ep(all_users: bool) -> Option<String> {
 }
 
 fn find_vitis_ep_dll(base_dir: &Path) -> String {
-    // 1. Optional explicit override via environment variable
     if let Ok(env_path) = std::env::var("ALLY_FG_VITIS_EP") {
         let p = PathBuf::from(env_path.trim());
         if p.exists() {
             return p.to_string_lossy().into_owned();
         }
     }
-    // 2. Local DLL placed next to ally_fg.exe
     if let Some(local) = find_vitis_dll_in_dir(base_dir) {
         return local.to_string_lossy().into_owned();
     }
-    // 3. Current-user AppxPackage query (works WITHOUT admin rights on Windows 11,
-    //    discovers both Microsoft.WinML.AMD.NPU.* and WindowsWorkload.EP.AMD.VitisAI.*)
     if let Some(dll) = query_appx_vitis_ep(false) {
         return dll;
     }
-    // 4. Direct WindowsApps directory scan (when readable)
     if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
         let mut matches: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(is_vitis_ep_pkg_name)
-                    .unwrap_or(false)
-            })
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).map(is_vitis_ep_pkg_name).unwrap_or(false))
             .collect();
-        // Prefer WinML.AMD.NPU (2.x) over WindowsWorkload.EP.AMD.VitisAI (1.8.x), newest first
         matches.sort_by(|a, b| {
             let sa = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let sb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -708,7 +295,6 @@ fn find_vitis_ep_dll(base_dir: &Path) -> String {
             }
         }
     }
-    // 5. AllUsers AppxPackage fallback (when running elevated)
     if let Some(dll) = query_appx_vitis_ep(true) {
         return dll;
     }
@@ -722,16 +308,22 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> Vec<u8> {
         let hr = D3DCompile(
             HLSL_SRC.as_ptr() as *const c_void,
             HLSL_SRC.len(),
-            None, None, None,
-            entry, target, 1u32 << 15, 0, // D3DCOMPILE_OPTIMIZATION_LEVEL3
-            &mut blob, Some(&mut err),
+            None,
+            None,
+            None,
+            entry,
+            target,
+            1u32 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            0,
+            &mut blob,
+            Some(&mut err),
         );
         if hr.is_err() {
             if let Some(e) = err {
                 let s = std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize());
-                panic!("HLSL compile error: {}", String::from_utf8_lossy(s));
+                panic!("HLSL compile error ({:?}): {}", entry.to_string(), String::from_utf8_lossy(s));
             }
-            panic!("HLSL compile failed: {:?}", hr);
+            panic!("HLSL compile failed ({:?}): {:?}", entry.to_string(), hr);
         }
         let b = blob.unwrap();
         std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
@@ -750,10 +342,11 @@ fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
             ..Default::default()
         };
         RegisterClassW(&wc);
+        let title = to_wide_str(&format!("Ally FrameGen v{APP_VERSION} (XDNA 2)"));
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             cls,
-            w!("Ally FrameGen (XDNA 2)"),
+            PCWSTR(title.as_ptr()),
             WS_POPUP | WS_VISIBLE,
             0, 0, w, h,
             None, None, hinst, None,
@@ -773,22 +366,29 @@ struct NpuResult {
     scene_cut: bool,
     is_static: bool,
     bgra_recycled: Vec<u8>,
-    flow_i16: Vec<i16>,
-    mask_u8: Vec<u8>,
+    out_pack: Vec<u16>,
     npu_ms: f64,
+    npu_only_ms: f64,
+    cpu_glue_ms: f64,
     done_at: Instant,
     error: Option<String>,
 }
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_TASK: &str = "AllyFrameGen_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn cfg_path() -> PathBuf {
-    app_dir().join("ally_fg.cfg")
-}
+fn cfg_path() -> PathBuf { app_dir().join("ally_fg.cfg") }
 
 fn is_autostart_enabled() -> bool {
     use std::os::windows::process::CommandExt;
+    let task_ok = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", AUTOSTART_TASK])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if task_ok { return true; }
     std::process::Command::new("reg.exe")
         .args(["query", RUN_KEY, "/v", "Ally_FG"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -799,24 +399,21 @@ fn is_autostart_enabled() -> bool {
 
 fn set_autostart(enable: bool) -> bool {
     use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("reg.exe").args(["delete", RUN_KEY, "/v", "Ally_FG", "/f"]).creation_flags(CREATE_NO_WINDOW).output();
+    let _ = std::process::Command::new("reg.exe").args(["delete", RUN_KEY, "/v", "NPU_FG", "/f"]).creation_flags(CREATE_NO_WINDOW).output();
+    let _ = std::fs::remove_file(app_dir().join("run_autostart.vbs"));
     if enable {
         let exe = std::env::current_exe().unwrap_or_else(|_| app_dir().join("ally_fg.exe"));
-        // GUI subsystem binary runs without a console window, so launch directly (no VBS needed!)
-        let val = format!("\"{}\" --start-hidden", exe.to_string_lossy());
-        let _ = std::process::Command::new("reg.exe")
-            .args(["add", RUN_KEY, "/v", "Ally_FG", "/t", "REG_SZ", "/d", &val, "/f"])
+        let tr = format!("\"{}\" --start-hidden", exe.to_string_lossy());
+        let _ = std::process::Command::new("schtasks.exe")
+            .args(["/Create", "/TN", AUTOSTART_TASK, "/TR", &tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     } else {
-        let _ = std::process::Command::new("reg.exe")
-            .args(["delete", RUN_KEY, "/v", "Ally_FG", "/f"])
+        let _ = std::process::Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", AUTOSTART_TASK, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        let _ = std::process::Command::new("reg.exe")
-            .args(["delete", RUN_KEY, "/v", "NPU_FG", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = std::fs::remove_file(app_dir().join("run_autostart.vbs"));
     }
     is_autostart_enabled()
 }
@@ -826,59 +423,37 @@ struct ProfileCfg {
     mode_idx: i32,
     show_graph: bool,
     show_fps: i32,
-    use_b1: bool,
 }
 
-fn profiles_path() -> PathBuf {
-    app_dir().join("ally_fg_profiles.ini")
-}
+fn profiles_path() -> PathBuf { app_dir().join("ally_fg_profiles.ini") }
 
 fn parse_profiles_str(txt: &str) -> BTreeMap<String, ProfileCfg> {
     let mut map = BTreeMap::new();
     let mut cur_key: Option<String> = None;
-    let mut cur_cfg = ProfileCfg {
-        mode_idx: 0,
-        show_graph: true,
-        show_fps: 1,
-        use_b1: false,
-    };
+    let mut cur_cfg = ProfileCfg { mode_idx: 0, show_graph: true, show_fps: 1 };
     for raw in txt.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
         if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
-            if let Some(k) = cur_key.take() {
-                map.insert(k, cur_cfg);
-            }
+            if let Some(k) = cur_key.take() { map.insert(k, cur_cfg); }
             cur_key = Some(line[1..line.len() - 1].trim().to_ascii_lowercase());
-            cur_cfg = ProfileCfg {
-                mode_idx: 0,
-                show_graph: true,
-                show_fps: 1,
-                use_b1: false,
-            };
+            cur_cfg = ProfileCfg { mode_idx: 0, show_graph: true, show_fps: 1 };
         } else if let Some((k, v)) = line.split_once('=') {
             let n = v.trim().parse::<i32>().unwrap_or(0);
             match k.trim() {
                 "mode_idx" => cur_cfg.mode_idx = n.clamp(0, 6),
                 "show_graph" => cur_cfg.show_graph = n != 0,
                 "show_fps" => cur_cfg.show_fps = if n != 0 { 1 } else { 0 },
-                "use_b1" => cur_cfg.use_b1 = n != 0,
                 _ => {}
             }
         }
     }
-    if let Some(k) = cur_key {
-        map.insert(k, cur_cfg);
-    }
+    if let Some(k) = cur_key { map.insert(k, cur_cfg); }
     map
 }
 
 fn load_profiles() -> BTreeMap<String, ProfileCfg> {
-    let Ok(txt) = std::fs::read_to_string(profiles_path()) else {
-        return BTreeMap::new();
-    };
+    let Ok(txt) = std::fs::read_to_string(profiles_path()) else { return BTreeMap::new(); };
     parse_profiles_str(&txt)
 }
 
@@ -886,11 +461,10 @@ fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
     let mut out = String::from("# Ally FrameGen Per-Game Auto-Profiles (managed automatically)\n");
     for (exe, cfg) in profiles {
         out.push_str(&format!(
-            "\n[{exe}]\nmode_idx={}\nshow_graph={}\nshow_fps={}\nuse_b1={}\n",
+            "\n[{exe}]\nmode_idx={}\nshow_graph={}\nshow_fps={}\n",
             cfg.mode_idx,
             if cfg.show_graph { 1 } else { 0 },
             cfg.show_fps,
-            if cfg.use_b1 { 1 } else { 0 },
         ));
     }
     let _ = std::fs::write(profiles_path(), out);
@@ -899,60 +473,39 @@ fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
 fn get_foreground_game_exe() -> Option<String> {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return None;
-        }
+        if fg.0.is_null() { return None; }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
+        if pid == 0 { return None; }
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
-        if !ok || len == 0 {
-            return None;
-        }
+        if !ok || len == 0 { return None; }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         let exe = Path::new(&full).file_name()?.to_string_lossy().to_ascii_lowercase();
         const IGNORED: &[&str] = &[
-            "ally_fg.exe",
-            "npu_fg.exe",
-            "explorer.exe",
-            "searchhost.exe",
-            "shellexperiencehost.exe",
-            "startmenuexperiencehost.exe",
-            "applicationframehost.exe",
-            "textinputhost.exe",
-            "taskmgr.exe",
-            "lockapp.exe",
-            "dwm.exe",
-            "armourycrate.exe",
-            "armourycrate.usersessionhelper.exe",
-            "armourycratese.usersessionhelper.exe",
-            "gamingservicesui.exe",
-            "pickerhost.exe",
-            "acse.exe",
+            "ally_fg.exe", "npu_fg.exe", "explorer.exe", "searchhost.exe",
+            "shellexperiencehost.exe", "startmenuexperiencehost.exe", "applicationframehost.exe",
+            "textinputhost.exe", "taskmgr.exe", "lockapp.exe", "dwm.exe",
+            "armourycrate.exe", "armourycrate.usersessionhelper.exe",
+            "armourycratese.usersessionhelper.exe", "gamingservicesui.exe", "pickerhost.exe", "acse.exe",
         ];
-        if IGNORED.contains(&exe.as_str()) {
-            return None;
-        }
+        if IGNORED.contains(&exe.as_str()) { return None; }
         Some(exe)
     }
 }
 
-fn save_cfg(mode_idx: i32, show_graph: bool, show_fps: i32, use_b1: bool) {
+fn save_cfg(mode_idx: i32, show_graph: bool, show_fps: i32) {
     let txt = format!(
-        "mode_idx={mode_idx}\nshow_graph={}\nshow_fps={show_fps}\nuse_b1={}\n",
+        "mode_idx={mode_idx}\nshow_graph={}\nshow_fps={show_fps}\n",
         if show_graph { 1 } else { 0 },
-        if use_b1 { 1 } else { 0 },
     );
     let _ = std::fs::write(cfg_path(), txt);
 }
 
-fn load_cfg(mode_idx: &mut i32, show_graph: &mut bool, show_fps: &mut i32, use_b1: &mut bool) {
+fn load_cfg(mode_idx: &mut i32, show_graph: &mut bool, show_fps: &mut i32) {
     if let Ok(txt) = std::fs::read_to_string(cfg_path()) {
         for line in txt.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -961,7 +514,6 @@ fn load_cfg(mode_idx: &mut i32, show_graph: &mut bool, show_fps: &mut i32, use_b
                     "mode_idx" => *mode_idx = n.clamp(0, 6),
                     "show_graph" => *show_graph = n != 0,
                     "show_fps" => *show_fps = if n != 0 { 1 } else { 0 },
-                    "use_b1" => *use_b1 = n != 0,
                     _ => {}
                 }
             }
@@ -980,22 +532,81 @@ fn show_msg_box(title: &str, msg: &str, is_error: bool) {
     }
 }
 
-fn main() {
-    // Prevent accidental double-launch when double-clicking ally_fg.exe
-    let _single_instance_mutex = unsafe {
-        let h = CreateMutexW(None, false, w!("Local\\AllyFG_SingleInstance_v1")).ok();
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            show_msg_box(
-                "Ally FrameGen",
-                "Ally FrameGen is already running in the system tray.\n\nPress Alt+PageUp (or View+R3) to toggle FrameGen, or Alt+PageDown (View+Menu) to open the menu.",
-                false,
-            );
-            if let Some(mh) = h { let _ = CloseHandle(mh); }
-            return;
+/// Offline bit-exact parity & speed verification mode (`--verify-dualpyr <in_f32.bin> <out_f32.bin>`).
+fn run_verify_dualpyr(in_path: &str, out_path: &str, log_path: &str) {
+    let mut log_f = if !log_path.is_empty() { std::fs::File::create(log_path).ok() } else { None };
+    let mut logln = |s: String| {
+        eprintln!("{s}");
+        if let Some(ref mut f) = log_f {
+            let _ = writeln!(f, "{s}");
         }
-        h
     };
 
+    let base_dir = app_dir();
+    let ort_dll = find_ort_dll(&base_dir);
+    let vitis_dll = find_vitis_ep_dll(&base_dir);
+    let t_init = Instant::now();
+    let mut npu = match NpuFlowEngine::new(&ort_dll, &vitis_dll, &base_dir, 0, false) {
+        Ok(e) => e,
+        Err(err) => {
+            logln(format!("[VERIFY] NPU init FAILED: {err}"));
+            std::process::exit(1);
+        }
+    };
+    logln(format!("[VERIFY] DualPyr v4-Fast NPU init OK in {:.2}s", t_init.elapsed().as_secs_f64()));
+
+    let raw = std::fs::read(in_path).expect("Failed to read verify input binary");
+    let frame_floats = 3 * ENC_H * ENC_W;
+    let frame_bytes = frame_floats * 4;
+    assert!(raw.len() % frame_bytes == 0 && raw.len() >= frame_bytes * 2, "Invalid frame binary size");
+    let n_frames = raw.len() / frame_bytes;
+    let floats: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+
+    let mut out_bytes = Vec::with_capacity((n_frames - 1) * OUT_PACK_LEN * 4);
+    let mut totals = Vec::new();
+    let mut npus = Vec::new();
+    let mut cpus = Vec::new();
+
+    for i in 0..n_frames {
+        let frame = &floats[i * frame_floats..(i + 1) * frame_floats];
+        let t0 = Instant::now();
+        let ready = npu.process_raw_planar(1, (i + 1) as u64, frame).expect("NPU process_raw_planar failed");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ready {
+            totals.push(ms);
+            npus.push(npu.last_npu_only_ms);
+            cpus.push(npu.last_cpu_glue_ms);
+            for &v in &npu.out_pack {
+                out_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            if i <= 3 || i + 1 == n_frames {
+                logln(format!(
+                    "[VERIFY] pair {:02}: total={:.2}ms (npu={:.2}ms + cpu={:.2}ms)",
+                    i - 1, ms, npu.last_npu_only_ms, npu.last_cpu_glue_ms
+                ));
+            }
+        }
+    }
+    std::fs::write(out_path, &out_bytes).expect("Failed to write verify output binary");
+    if totals.len() >= 3 {
+        let mut t_s = totals[2..].to_vec();
+        let mut n_s = npus[2..].to_vec();
+        let mut c_s = cpus[2..].to_vec();
+        t_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        n_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        c_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mid = t_s.len() / 2;
+        logln(format!(
+            "[VERIFY] DONE {} pairs | steady p50 total={:.2}ms (npu={:.2}ms + cpu={:.2}ms) | min={:.2}ms",
+            totals.len(), t_s[mid], n_s[mid], c_s[mid], t_s[0]
+        ));
+    }
+}
+
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut duration_s: f64 = 0.0;
     let mut show_fps: i32 = 1;
@@ -1006,17 +617,23 @@ fn main() {
     let mut start_hidden: bool = false;
     let mut stats_out = String::new();
     let mut ready_file = String::new();
-    let mut pipeline_mode: u8 = 2; // 0=baseline, 1=exp_a (async NPU recv), 2=exp_ab (early staging + async NPU recv)
+    let mut log_path = String::new();
+    let mut dump_prefix = String::new();
+    let mut pipeline_mode: u8 = 2;
     let mut use_two_slots: bool = true;
     let mut mode_override: Option<i32> = None;
+    let mut verify_args: Option<(String, String)> = None;
 
-    let mut use_b1_init: bool = false;
-    load_cfg(&mut mode_idx, &mut show_graph, &mut show_fps, &mut use_b1_init);
-    USE_BLOCK1.store(use_b1_init, Ordering::Relaxed);
+    load_cfg(&mut mode_idx, &mut show_graph, &mut show_fps);
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--verify-dualpyr" if i + 2 < args.len() => {
+                verify_args = Some((args[i + 1].clone(), args[i + 2].clone()));
+                i += 2;
+            }
+            "--log" if i + 1 < args.len() => { log_path = args[i + 1].clone(); i += 1; }
             "--duration" if i + 1 < args.len() => { duration_s = args[i + 1].parse().unwrap_or(0.0); i += 1; }
             "--mult" if i + 1 < args.len() => {
                 let m = args[i + 1].parse::<i32>().unwrap_or(2);
@@ -1031,10 +648,7 @@ fn main() {
                 };
                 i += 1;
             }
-            "--slots" if i + 1 < args.len() => {
-                use_two_slots = args[i + 1].as_str() != "1";
-                i += 1;
-            }
+            "--slots" if i + 1 < args.len() => { use_two_slots = args[i + 1].as_str() != "1"; i += 1; }
             "--mode" if i + 1 < args.len() => {
                 let m = args[i + 1].parse::<i32>().unwrap_or(mode_idx).clamp(0, 6);
                 mode_idx = m;
@@ -1045,10 +659,42 @@ fn main() {
             "--no-badge" | "--no-fps" => { show_fps = 0; }
             "--stats" if i + 1 < args.len() => { stats_out = args[i + 1].clone(); i += 1; }
             "--ready" if i + 1 < args.len() => { ready_file = args[i + 1].clone(); i += 1; }
+            "--dump-frame" if i + 1 < args.len() => { dump_prefix = args[i + 1].clone(); i += 1; }
             _ => {}
         }
         i += 1;
     }
+
+    if let Some((in_p, out_p)) = verify_args {
+        run_verify_dualpyr(&in_p, &out_p, &log_path);
+        return;
+    }
+
+    let mut log_file = if !log_path.is_empty() { std::fs::File::create(&log_path).ok() } else { None };
+    macro_rules! logln {
+        ($($arg:tt)*) => {{
+            let s = format!($($arg)*);
+            eprintln!("{s}");
+            if let Some(ref mut f) = log_file {
+                let _ = writeln!(f, "{s}");
+                let _ = f.flush();
+            }
+        }};
+    }
+
+    let _single_instance_mutex = unsafe {
+        let h = CreateMutexW(None, false, w!("Local\\AllyFG_SingleInstance_v1")).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            show_msg_box(
+                "Ally FrameGen",
+                "Ally FrameGen is already running in the system tray.\n\nPress Alt+PageUp (or View+R3) to toggle FrameGen, or Alt+PageDown (View+Menu) to open the menu.",
+                false,
+            );
+            if let Some(mh) = h { let _ = CloseHandle(mh); }
+            return;
+        }
+        h
+    };
 
     unsafe {
         let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
@@ -1057,32 +703,21 @@ fn main() {
         timeBeginPeriod(1);
     }
 
-    // 1. Spawn dedicated XDNA 2 NPU Worker Thread with (gen, frame_id) pair tagging & zero-latency Event wakeup!
-    let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<i16>, Vec<u8>)>(1);
-    let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
-    let (tx_init, rx_init) = mpsc::sync_channel::<Result<bool, String>>(1);
-    let npu_event = unsafe { CreateEventW(None, false, false, None).ok() };
-    let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
-
+    // 1. Pre-flight check for ORT DLL + all 3 DualPyr v4-Fast EPContext models + WinML AMD NPU EP
     let base_dir = app_dir();
     let ort_dll = find_ort_dll(&base_dir);
     let vitis_dll = find_vitis_ep_dll(&base_dir);
-    let enc_model = base_dir.join("rife_encode_384x224_ctx.onnx").to_string_lossy().into_owned();
-    let b0_model = base_dir.join("rife_block0_384x224_ctx.onnx").to_string_lossy().into_owned();
-    let b1_model = base_dir.join("rife_block1_384x224_ctx.onnx").to_string_lossy().into_owned();
-    let cache_dir = base_dir.to_string_lossy().into_owned();
-
-    // Friendly pre-flight checks before spawning NPU thread (no cryptic WindowsApps Error 126!)
     let mut missing_files = Vec::new();
     if !Path::new(&ort_dll).exists() { missing_files.push("onnxruntime.dll"); }
-    if !Path::new(&enc_model).exists() { missing_files.push("rife_encode_384x224_ctx.onnx"); }
-    if !Path::new(&b0_model).exists() { missing_files.push("rife_block0_384x224_ctx.onnx"); }
+    for &mf in &DUALPYR_MODEL_FILES {
+        if !base_dir.join(mf).exists() { missing_files.push(mf); }
+    }
     if !missing_files.is_empty() {
         let list = missing_files.join("\n  • ");
         show_msg_box(
-            "Ally FrameGen — Missing Files",
+            "Ally FrameGen DualPyr — Missing Files",
             &format!(
-                "Some required runtime files were not found next to ally_fg.exe:\n\n  • {list}\n\nPlease extract the full Ally FrameGen release ZIP into one folder and keep all files together."
+                "Required runtime/model files were not found next to ally_fg.exe:\n\n  • {list}\n\nKeep onnxruntime.dll and all 3 v4_*_ctx.onnx files in the same folder."
             ),
             true,
         );
@@ -1091,28 +726,26 @@ fn main() {
     if !Path::new(&vitis_dll).exists() {
         show_msg_box(
             "Ally FrameGen — AMD XDNA 2 NPU Not Found",
-            "A compatible AMD XDNA 2 NPU runtime was not found on this PC.\n\nAlly FrameGen is built for Windows 11 handhelds and PCs with an AMD XDNA 2 NPU — such as the ROG Xbox Ally X (Ryzen AI Z2 Extreme) or Ryzen AI 300 series.\n\nIf you are on a supported device, please install the latest AMD NPU driver and Windows 11 updates (Windows ML AMD NPU Execution Provider).",
+            "A compatible AMD XDNA 2 NPU runtime was not found on this PC.\n\nPlease verify AMD NPU driver and Windows ML AMD NPU Execution Provider installation.",
             true,
         );
         return;
     }
-    eprintln!("[NPU] Auto-discovered VitisAI EP: {vitis_dll}");
+    logln!("[NPU] Auto-discovered VitisAI EP: {vitis_dll}");
 
+    let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<u16>)>(1);
+    let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
+    let (tx_init, rx_init) = mpsc::sync_channel::<Result<f64, String>>(1);
+    let npu_event = unsafe { CreateEventW(None, false, false, None).ok() };
+    let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
+
+    let model_dir_worker = base_dir.clone();
     let npu_thread = std::thread::spawn(move || {
-        unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); }
+        // Keep NPU worker at normal priority so CPU glue never preempts the game's render threads!
         let t_init = Instant::now();
-        let res = NpuFlowEngine::new(
-            &ort_dll,
-            &vitis_dll,
-            &enc_model,
-            &b0_model,
-            Some(&b1_model),
-            &cache_dir,
-        );
-        let mut npu = match res {
+        let mut npu = match NpuFlowEngine::new(&ort_dll, &vitis_dll, &model_dir_worker, 0, false) {
             Ok(e) => {
-                eprintln!("[NPU] Pre-compiled XDNA 2 EP Context (enc+b0+b1 native 192x112) ready in {:.2}s!", t_init.elapsed().as_secs_f64());
-                let _ = tx_init.send(Ok(e.has_b1));
+                let _ = tx_init.send(Ok(t_init.elapsed().as_secs_f64()));
                 e
             }
             Err(err) => {
@@ -1120,21 +753,19 @@ fn main() {
                 return;
             }
         };
-        while let Ok((gen, frame_id, bgra, mut flow_buf, mut mask_buf)) = rx_in.recv() {
+        while let Ok((gen, frame_id, bgra, mut pack_buf)) = rx_in.recv() {
             let t0 = Instant::now();
-            let (ready, err_opt) = match npu.process_frame(gen, frame_id, &bgra, ENC_W * 4, USE_BLOCK1.load(Ordering::Relaxed)) {
+            let (ready, err_opt) = match npu.process_frame(gen, frame_id, &bgra, ENC_W * 4) {
                 Ok(r) => (r, None),
                 Err(e) => (false, Some(e)),
             };
             let done_at = Instant::now();
             let npu_ms = done_at.duration_since(t0).as_secs_f64() * 1000.0;
             if ready && !npu.last_is_static {
-                for (dst, &src) in flow_buf.iter_mut().zip(npu.flow_uv.iter()) {
-                    *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                if pack_buf.len() != OUT_PACK_LEN {
+                    pack_buf.resize(OUT_PACK_LEN, 0);
                 }
-                for (dst, &src) in mask_buf.iter_mut().zip(npu.mask.iter()) {
-                    *dst = (src.clamp(0.0, 1.0) * 255.0) as u8;
-                }
+                pack_buf.copy_from_slice(&npu.out_pack_f16);
             }
             let msg = NpuResult {
                 gen,
@@ -1144,44 +775,37 @@ fn main() {
                 scene_cut: npu.last_scene_cut,
                 is_static: npu.last_is_static,
                 bgra_recycled: bgra,
-                flow_i16: flow_buf,
-                mask_u8: mask_buf,
+                out_pack: pack_buf,
                 npu_ms,
+                npu_only_ms: npu.last_npu_only_ms,
+                cpu_glue_ms: npu.last_cpu_glue_ms,
                 done_at,
                 error: err_opt,
             };
-            if tx_out.send(msg).is_err() {
-                break;
-            }
+            if tx_out.send(msg).is_err() { break; }
             if npu_event_raw != 0 {
                 unsafe { let _ = SetEvent(HANDLE(npu_event_raw as *mut c_void)); }
             }
         }
     });
-    let has_b1_model = match rx_init.recv() {
-        Ok(Ok(has_b1)) => has_b1,
+
+    match rx_init.recv() {
+        Ok(Ok(init_s)) => {
+            logln!("[NPU] AllyFG-DualPyr v4-Fast (3 EPContext=1 calls, 384x256 -> 192x128 PixelShuffle + 1-pass 4-tap) ready in {init_s:.2}s!");
+        }
         Ok(Err(err)) => {
-            eprintln!("[Ally FrameGen] Startup error: {err}");
-            show_msg_box(
-                "Ally FrameGen — Startup Error",
-                &format!(
-                    "Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}\n\nPlease make sure:\n1. onnxruntime.dll and rife_*_ctx.onnx are in the same folder as ally_fg.exe\n2. You are on Windows 11 with an AMD XDNA 2 NPU and Windows ML AMD NPU EP installed."
-                ),
-                true,
-            );
+            logln!("[Ally FrameGen] Startup error: {err}");
+            show_msg_box("Ally FrameGen DualPyr — Startup Error", &format!("Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}"), true);
             return;
         }
         Err(err) => {
-            eprintln!("[Ally FrameGen] NPU worker channel closed: {err}");
-            show_msg_box("Ally FrameGen — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
+            logln!("[Ally FrameGen] NPU worker channel closed: {err}");
+            show_msg_box("Ally FrameGen DualPyr — Startup Error", &format!("NPU worker thread exited unexpectedly: {err}"), true);
             return;
         }
-    };
-    if !has_b1_model {
-        USE_BLOCK1.store(false, Ordering::Relaxed);
     }
 
-    // 2. Create D3D11 Device + DXGI Desktop Duplication (keep adapter for clean re-enum on mode switch!)
+    // 2. Create D3D11 Device + DXGI Desktop Duplication
     let (device, ctx, adapter, mut dup, mut width, mut height) = unsafe {
         let mut dev = None;
         let mut ctx = None;
@@ -1194,9 +818,8 @@ fn main() {
         ).expect("D3D11CreateDevice failed");
         let dev = dev.unwrap();
         let ctx = ctx.unwrap();
-
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
-        let _ = dxgi_dev.SetGPUThreadPriority(0); // Normal GPU priority: zero preemption of game DX12 queues!
+        let _ = dxgi_dev.SetGPUThreadPriority(0);
         if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
             let _ = dxgi_dev1.SetMaximumFrameLatency(1);
         }
@@ -1209,9 +832,9 @@ fn main() {
         let dup = output1.DuplicateOutput(&dev).expect("DuplicateOutput failed");
         (dev, ctx, adapter, Some(dup), w, h)
     };
-    eprintln!("[DX11] Desktop Duplication ready: {width}x{height}");
+    logln!("[DX11] Desktop Duplication ready: {width}x{height}");
 
-    // 3. Create Borderless Topmost Flip-Model DX11 SwapChain with VRR/FreeSync (ALLOW_TEARING on 3 buffers)
+    // 3. Create Borderless Topmost Flip-Model SwapChain (VRR/ALLOW_TEARING)
     let hwnd = create_overlay_hwnd(width as i32, height as i32);
     add_tray_icon(hwnd);
     let (swap_chain, mut rtv_back, sc_flags, present_flags) = unsafe {
@@ -1247,24 +870,33 @@ fn main() {
         let bb: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
         let mut rtv = None;
         device.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
-        eprintln!("[DX11] SwapChain ready (BufferCount=3, VRR/ALLOW_TEARING={allow_tearing})");
+        logln!("[DX11] SwapChain ready (BufferCount=3, VRR/ALLOW_TEARING={allow_tearing})");
         (sc, rtv.unwrap(), sc_flags, p_flags)
     };
 
-    // 4. Shaders, Sampler, Constant Buffer, Textures
-    let (vs, ps_down, ps_copy, ps_refine, ps_warp, sampler, cb) = unsafe {
-        let vs_b = compile_shader(s!("vs_main"), s!("vs_5_0"));
-        let pd_b = compile_shader(s!("ps_downscale"), s!("ps_5_0"));
-        let pc_b = compile_shader(s!("ps_copy"), s!("ps_5_0"));
-        let pr_b = compile_shader(s!("ps_refine_flow"), s!("ps_5_0"));
-        let pw_b = compile_shader(s!("ps_warp"), s!("ps_5_0"));
-        let mut vs = None; let mut pd = None; let mut pc = None; let mut pr = None; let mut pw = None;
-        device.CreateVertexShader(&vs_b, None, Some(&mut vs)).unwrap();
-        device.CreatePixelShader(&pd_b, None, Some(&mut pd)).unwrap();
-        device.CreatePixelShader(&pc_b, None, Some(&mut pc)).unwrap();
-        device.CreatePixelShader(&pr_b, None, Some(&mut pr)).unwrap();
-        device.CreatePixelShader(&pw_b, None, Some(&mut pw)).unwrap();
+    // 4. Compile ONLY 5 ultra-lean DualPyr D3D11 Shaders!
+    let t_sh = Instant::now();
+    let mk_ps = |entry: PCSTR| -> ID3D11PixelShader {
+        let b = compile_shader(entry, s!("ps_5_0"));
+        unsafe {
+            let mut ps = None;
+            device.CreatePixelShader(&b, None, Some(&mut ps)).unwrap();
+            ps.unwrap()
+        }
+    };
+    let vs = unsafe {
+        let b = compile_shader(s!("vs_main"), s!("vs_5_0"));
+        let mut s_out = None;
+        device.CreateVertexShader(&b, None, Some(&mut s_out)).unwrap();
+        s_out.unwrap()
+    };
+    let ps_down         = mk_ps(s!("ps_downscale"));
+    let ps_copy         = mk_ps(s!("ps_copy"));
+    let ps_extrap       = mk_ps(s!("ps_extrap"));
+    let ps_dualpyr_4tap = mk_ps(s!("ps_dualpyr_4tap"));
+    logln!("[DX11] Compiled all 5 DualPyr HLSL shaders in {:.0}ms!", t_sh.elapsed().as_secs_f64() * 1000.0);
 
+    let (sampler, cb) = unsafe {
         let s_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -1284,7 +916,7 @@ fn main() {
         };
         let mut cb = None;
         device.CreateBuffer(&cb_desc, None, Some(&mut cb)).unwrap();
-        (vs.unwrap(), pd.unwrap(), pc.unwrap(), pr.unwrap(), pw.unwrap(), samp.unwrap(), cb.unwrap())
+        (samp.unwrap(), cb.unwrap())
     };
 
     let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, bind: u32, usage: D3D11_USAGE, cpu: u32| -> ID3D11Texture2D {
@@ -1300,29 +932,46 @@ fn main() {
         }
     };
 
-    // 4-slot indexed GPU ring + 2-slot staging ring with exact (gen, frame_id, timestamp) contract!
-    let mut t_ring: [ID3D11Texture2D; 4] = std::array::from_fn(|_| {
+    const RING_N: usize = 16;
+    let mut t_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
         make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
     });
-    let mut srv_ring: [ID3D11ShaderResourceView; 4] = std::array::from_fn(|idx| unsafe {
+    let mut srv_ring: [ID3D11ShaderResourceView; RING_N] = std::array::from_fn(|idx| unsafe {
         let mut s = None;
         device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
         s.unwrap()
     });
     let down_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-    let d_ring: [ID3D11Texture2D; 4] = std::array::from_fn(|_| {
+    let d_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
         make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0)
     });
-    let rtv_d_ring: [ID3D11RenderTargetView; 4] = std::array::from_fn(|idx| unsafe {
-        let mut r = None;
-        device.CreateRenderTargetView(&d_ring[idx], None, Some(&mut r)).unwrap();
-        r.unwrap()
+    let rtv_d_ring: [ID3D11RenderTargetView; RING_N] = std::array::from_fn(|idx| unsafe {
+        let mut r = None; device.CreateRenderTargetView(&d_ring[idx], None, Some(&mut r)).unwrap(); r.unwrap()
     });
-    let srv_d_ring: [ID3D11ShaderResourceView; 4] = std::array::from_fn(|idx| unsafe {
-        let mut s = None;
-        device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s)).unwrap();
-        s.unwrap()
+    let srv_d_ring: [ID3D11ShaderResourceView; RING_N] = std::array::from_fn(|idx| unsafe {
+        let mut s = None; device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
     });
+    let stage_tex: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+        make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)
+    });
+
+    // 2-slot dynamic 192x128 RGBA16F GPU textures for DualPyr (2x less VRAM & PCIe/LPDDR5X bandwidth!)
+    let mk_dyn_pair = || -> ([ID3D11Texture2D; 2], [ID3D11ShaderResourceView; 2]) {
+        let ts: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+            make_tex(
+                OUT_W as u32, OUT_H as u32, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32,
+            )
+        });
+        let srvs: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
+            let mut s = None; device.CreateShaderResourceView(&ts[idx], None, Some(&mut s)).unwrap(); s.unwrap()
+        });
+        (ts, srvs)
+    };
+    let (tex_fl_a, srv_fl_a) = mk_dyn_pair();
+    let (tex_fl_b, srv_fl_b) = mk_dyn_pair();
+    let (tex_c_lg, srv_c_lg) = mk_dyn_pair();
+
     let mut qpc_freq_i: i64 = 1;
     let mut qpc_origin_i: i64 = 0;
     unsafe {
@@ -1335,20 +984,15 @@ fn main() {
         unsafe { let _ = QueryPerformanceCounter(&mut c); }
         (c - qpc_origin_i) as f64 / qpc_freq
     };
-    let qpc_raw_to_s = |raw: i64| -> f64 {
-        (raw - qpc_origin_i) as f64 / qpc_freq
-    };
+    let qpc_raw_to_s = |raw: i64| -> f64 { (raw - qpc_origin_i) as f64 / qpc_freq };
 
     let t_init_ring = Instant::now();
-    let mut ring_id: [u64; 4] = [0; 4];
-    let mut ring_gen: [u64; 4] = [0; 4];
-    let mut ring_t: [Instant; 4] = [t_init_ring; 4];
-    let mut ring_qpc_s: [f64; 4] = [0.0; 4];
+    let mut ring_id: [u64; RING_N] = [0; RING_N];
+    let mut ring_gen: [u64; RING_N] = [0; RING_N];
+    let mut ring_t: [Instant; RING_N] = [t_init_ring; RING_N];
+    let mut ring_qpc_s: [f64; RING_N] = [0.0; RING_N];
     let mut ring_wr: usize = 0;
 
-    let stage_tex: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
-        make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)
-    });
     let mut stage_id: [u64; 2] = [0; 2];
     let mut stage_gen: [u64; 2] = [0; 2];
     let mut stage_t: [Instant; 2] = [t_init_ring; 2];
@@ -1374,10 +1018,10 @@ fn main() {
     let mut fallback_slot: usize = 0;
     let mut fallback_qpc: f64 = 0.0;
     let mut active_id_b: u64 = 0;
-    let mut ema_pipe_s: f64 = 0.016;
-    let mut lag_d_s: f64 = 0.040;
-    let mut lag_ramp: f64 = 1.0; // 0.0=EX (present time), 1.0=full interpolation lag_d_s
-    let mut ramp_dir: i8 = 0;    // +1=ramping IN (0->1 over 0.9s), -1=ramping OUT (1->0 over 0.45s then hide)
+    let mut ema_pipe_s: f64 = 0.015;
+    let mut lag_d_s: f64 = 0.038;
+    let mut lag_ramp: f64 = 1.0;
+    let mut ramp_dir: i8 = 0;
     let mut has_uploaded_flow: bool = false;
     let mut is_idle_static: bool = false;
     let mut static_since: Option<Instant> = None;
@@ -1389,6 +1033,8 @@ fn main() {
     let mut stage_wait_sum: f64 = 0.0;
     let mut stage_wait_cnt: u64 = 0;
     let mut npu_win_sum: f64 = 0.0;
+    let mut npu_only_win_sum: f64 = 0.0;
+    let mut cpu_glue_win_sum: f64 = 0.0;
     let mut npu_win_cnt: u64 = 0;
     let mut prev_p_s: f64 = 0.0;
     let mut prev_s_s: f64 = 0.0;
@@ -1398,41 +1044,12 @@ fn main() {
     let mut mot_early_clamps: u64 = 0;
     let mut mot_evictions: u64 = 0;
 
-    let tex_flow = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R16G16B16A16_SNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
-    let srv_flow = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_flow, None, Some(&mut s)).unwrap(); s.unwrap() };
-    let tex_mask = make_tex(FLOW_W as u32, FLOW_H as u32, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32);
-    let srv_mask = unsafe { let mut s = None; device.CreateShaderResourceView(&tex_mask, None, Some(&mut s)).unwrap(); s.unwrap() };
-
-    // 2-slot pre-refined 480x270 flow & mask MRT targets (1.11 MiB per slot -> switch strictly when S >= t(F1)!)
-    const REF_W: u32 = 480;
-    const REF_H: u32 = 270;
-    let ref_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-    let tex_flow_ref: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
-        make_tex(REF_W, REF_H, DXGI_FORMAT_R16G16B16A16_SNORM, ref_bind, D3D11_USAGE_DEFAULT, 0)
-    });
-    let rtv_flow_ref: [ID3D11RenderTargetView; 2] = std::array::from_fn(|idx| unsafe {
-        let mut r = None; device.CreateRenderTargetView(&tex_flow_ref[idx], None, Some(&mut r)).unwrap(); r.unwrap()
-    });
-    let srv_flow_ref: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
-        let mut s = None; device.CreateShaderResourceView(&tex_flow_ref[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-    });
-    let tex_mask_ref: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
-        make_tex(REF_W, REF_H, DXGI_FORMAT_R8_UNORM, ref_bind, D3D11_USAGE_DEFAULT, 0)
-    });
-    let rtv_mask_ref: [ID3D11RenderTargetView; 2] = std::array::from_fn(|idx| unsafe {
-        let mut r = None; device.CreateRenderTargetView(&tex_mask_ref[idx], None, Some(&mut r)).unwrap(); r.unwrap()
-    });
-    let srv_mask_ref: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
-        let mut s = None; device.CreateShaderResourceView(&tex_mask_ref[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-    });
-
     if !ready_file.is_empty() {
         let _ = std::fs::write(&ready_file, "READY\n");
     }
 
     let mut vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
     let vp_down = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ENC_W as f32, Height: ENC_H as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-    let vp_ref = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: REF_W as f32, Height: REF_H as f32, MinDepth: 0.0, MaxDepth: 1.0 };
 
     let t_start = Instant::now();
     let mut last_cap = t_start;
@@ -1450,9 +1067,10 @@ fn main() {
     let mut gpu_ms_sum: f64 = 0.0;
     let mut npu_runs: u64 = 0;
     let mut in_flight: bool = false;
+    let mut in_flight_since: Instant = t_start;
+    let mut watchdog_hidden: bool = false;
     let mut bgra_pool = vec![0u8; ENC_W * ENC_H * 4];
-    let mut flow_pool = vec![0i16; FLOW_H * FLOW_W * 4];
-    let mut mask_pool = vec![128u8; FLOW_H * FLOW_W];
+    let mut pack_pool = vec![0u16; OUT_PACK_LEN];
     let mut active: bool = !start_hidden;
     let mut window_shown: bool = !start_hidden;
     if start_hidden {
@@ -1476,14 +1094,10 @@ fn main() {
                             current_game_exe: &Option<String>,
                             mode_idx: i32,
                             show_graph: bool,
-                            show_fps: i32,
-                            use_b1: bool| {
-        save_cfg(mode_idx, show_graph, show_fps, use_b1);
+                            show_fps: i32| {
+        save_cfg(mode_idx, show_graph, show_fps);
         if let Some(exe) = current_game_exe {
-            profiles.insert(
-                exe.clone(),
-                ProfileCfg { mode_idx, show_graph, show_fps, use_b1 },
-            );
+            profiles.insert(exe.clone(), ProfileCfg { mode_idx, show_graph, show_fps });
             save_profiles(profiles);
         }
     };
@@ -1496,7 +1110,6 @@ fn main() {
         *rumble_until = Some(Instant::now() + Duration::from_millis(55));
     };
 
-    // Windows 11 High-Resolution Waitable Timer (~0.5ms precision, 0.0% CPU spin wattage!)
     let hi_timer = unsafe {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x001F0003).ok()
     };
@@ -1521,62 +1134,59 @@ fn main() {
         std::thread::sleep(dur);
     };
 
-    // Register standard Win32 global hotkeys (zero WH_KEYBOARD_LL hook -> cleaner & anti-cheat friendly!)
     let hk_ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let hk_alt = MOD_ALT | MOD_NOREPEAT;
     let hotkeys = [
-        (1, hk_ctrl_alt, b'S' as u32), // Ctrl+Alt+S = Toggle FG
-        (2, hk_ctrl_alt, b'2' as u32), // Ctrl+Alt+2 = 2X
-        (3, hk_ctrl_alt, b'3' as u32), // Ctrl+Alt+3 = 3X
-        (4, hk_ctrl_alt, b'Q' as u32), // Ctrl+Alt+Q = Quit
-        (5, hk_ctrl_alt, b'C' as u32), // Ctrl+Alt+C = Split compare
-        (6, hk_ctrl_alt, b'M' as u32), // Ctrl+Alt+M = In-game Menu
-        (11, hk_alt, 0x21),            // Alt+PageUp (VK_PRIOR) = Toggle FG (no Ctrl -> no in-game crouch!)
-        (16, hk_alt, 0x22),            // Alt+PageDown (VK_NEXT) = In-game Menu
+        (1, hk_ctrl_alt, b'S' as u32),
+        (2, hk_ctrl_alt, b'2' as u32),
+        (3, hk_ctrl_alt, b'3' as u32),
+        (4, hk_ctrl_alt, b'Q' as u32),
+        (5, hk_ctrl_alt, b'C' as u32),
+        (6, hk_ctrl_alt, b'M' as u32),
+        (11, hk_alt, 0x21),
+        (16, hk_alt, 0x22),
     ];
     let mut hk_ok = 0usize;
+    let mut hk_err = 0u32;
     unsafe {
         for &(id, mods, vk) in &hotkeys {
-            if RegisterHotKey(hwnd, id, mods, vk).is_ok() {
-                hk_ok += 1;
-            }
+            if RegisterHotKey(hwnd, id, mods, vk).is_ok() { hk_ok += 1; }
+            else if hk_err == 0 { hk_err = GetLastError().0; }
         }
     }
-    eprintln!("[Ally FrameGen] Registered {hk_ok}/{} Win32 hotkeys (Alt+PgUp=toggle, Alt+PgDn=menu, no WH_KEYBOARD_LL)", hotkeys.len());
+    logln!(
+        "[Ally FrameGen] DualPyr v4-Fast 384x256 + 1-Pass 4-Tap CLAMP LIVE (mode={mode_idx}, hidden={start_hidden}, hk={hk_ok}/{} err={hk_err}, Alt+PgUp=toggle, Alt+PgDn=menu) at {width}x{height}!",
+        hotkeys.len()
+    );
+    let mut dumped_frame = false;
+    let mut interp_frames_seen: u32 = 0;
 
-    eprintln!("[Ally FrameGen] v{} LIVE (mode={mode_idx}, hidden={start_hidden}, has_b1={has_b1_model}, Alt+PgUp=toggle, Alt+PgDn=menu) for {duration_s}s at {width}x{height}!", env!("CARGO_PKG_VERSION"));
+    let null_srvs_8: [Option<ID3D11ShaderResourceView>; 8] = Default::default();
     let mut npu_err_streak: u32 = 0;
-
     let mut should_quit = false;
+
     loop {
         if should_quit || (duration_s > 0.0 && t_start.elapsed().as_secs_f64() >= duration_s) {
             break;
         }
 
-        // Per-Game Auto-Profiles: poll foreground window .exe once per second (<0.02ms)
         if last_profile_poll.elapsed() >= Duration::from_secs(1) {
             last_profile_poll = Instant::now();
             if let Some(exe) = get_foreground_game_exe() {
                 if current_game_exe.as_deref() != Some(exe.as_str()) {
                     if let Some(&prof) = profiles.get(&exe) {
-                        if mode_override.is_none() {
-                            mode_idx = prof.mode_idx;
-                        }
+                        if mode_override.is_none() { mode_idx = prof.mode_idx; }
                         show_graph = prof.show_graph;
                         show_fps = prof.show_fps;
-                        USE_BLOCK1.store(prof.use_b1 && has_b1_model, Ordering::Relaxed);
-                        eprintln!(
-                            "[Ally FrameGen] Loaded profile [{exe}]: mode={mode_idx} b1={} graph={show_graph} fps={show_fps}",
-                            prof.use_b1 && has_b1_model
-                        );
+                        logln!("[Ally FrameGen] Loaded profile [{exe}]: mode={mode_idx} graph={show_graph} fps={show_fps}");
                     } else {
-                        eprintln!("[Ally FrameGen] Active game [{exe}] (using global defaults)");
+                        logln!("[Ally FrameGen] Active game [{exe}] (using global defaults)");
                     }
                     current_game_exe = Some(exe);
                 }
             }
         }
-        // Pump Win32 messages (tray icon + WM_HOTKEY)
+
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1585,7 +1195,6 @@ fn main() {
             }
         }
 
-        // Stop gamepad rumble after 55ms pulse
         if let Some(t_end) = rumble_until {
             if Instant::now() >= t_end {
                 unsafe {
@@ -1596,42 +1205,27 @@ fn main() {
             }
         }
 
-        // Native XInput gamepad controls:
-        //   View + Menu(Start) = toggle In-Game Menu!
-        //   View + R3          = quick toggle FG ON/OFF
-        //   When Menu OPEN: DPad Up/Down = select row, Left/Right/A = toggle value, B = close menu
-        //   When Menu CLOSED: View + DPad Up/Down = 3x / 2x
         unsafe {
             let mut st = XINPUT_STATE::default();
             if XInputGetState(0, &mut st) == 0 {
                 let btns = st.Gamepad.wButtons.0;
-                let back = (btns & XINPUT_GAMEPAD_BACK.0) != 0;
+                let back  = (btns & XINPUT_GAMEPAD_BACK.0) != 0;
                 let start = (btns & XINPUT_GAMEPAD_START.0) != 0;
-                let r3 = (btns & XINPUT_GAMEPAD_RIGHT_THUMB.0) != 0;
-                let up = (btns & XINPUT_GAMEPAD_DPAD_UP.0) != 0;
-                let down = (btns & XINPUT_GAMEPAD_DPAD_DOWN.0) != 0;
-                let left = (btns & XINPUT_GAMEPAD_DPAD_LEFT.0) != 0;
+                let r3    = (btns & XINPUT_GAMEPAD_RIGHT_THUMB.0) != 0;
+                let up    = (btns & XINPUT_GAMEPAD_DPAD_UP.0) != 0;
+                let down  = (btns & XINPUT_GAMEPAD_DPAD_DOWN.0) != 0;
+                let left  = (btns & XINPUT_GAMEPAD_DPAD_LEFT.0) != 0;
                 let right = (btns & XINPUT_GAMEPAD_DPAD_RIGHT.0) != 0;
                 let btn_a = (btns & XINPUT_GAMEPAD_A.0) != 0;
                 let btn_b = (btns & XINPUT_GAMEPAD_B.0) != 0;
 
                 if back && start {
-                    if !prev_menu_combo {
-                        PENDING_ACTION.store(6, Ordering::Relaxed);
-                        prev_menu_combo = true;
-                    }
-                } else {
-                    prev_menu_combo = false;
-                }
+                    if !prev_menu_combo { PENDING_ACTION.store(6, Ordering::Relaxed); prev_menu_combo = true; }
+                } else { prev_menu_combo = false; }
 
                 if back && r3 {
-                    if !prev_pad_combo {
-                        PENDING_ACTION.store(1, Ordering::Relaxed);
-                        prev_pad_combo = true;
-                    }
-                } else {
-                    prev_pad_combo = false;
-                }
+                    if !prev_pad_combo { PENDING_ACTION.store(1, Ordering::Relaxed); prev_pad_combo = true; }
+                } else { prev_pad_combo = false; }
 
                 if menu_open {
                     if last_nav_t.elapsed() > Duration::from_millis(180) {
@@ -1648,7 +1242,6 @@ fn main() {
                             pulse_rumble(&mut rumble_until, 22000);
                             match menu_sel {
                                 0 => {
-                                    // Menu order: 2X(0) -> 3X(1) -> 4X(5) -> A60(6) -> A72(2) -> A90(3) -> A120(4)
                                     const ORDER: [i32; 7] = [0, 1, 5, 6, 2, 3, 4];
                                     let pos = ORDER.iter().position(|&m| m == mode_idx).unwrap_or(0);
                                     mode_idx = ORDER[if left { (pos + 6) % 7 } else { (pos + 1) % 7 }];
@@ -1663,14 +1256,7 @@ fn main() {
                                 5 => { PENDING_ACTION.store(1, Ordering::Relaxed); }
                                 _ => {}
                             }
-                            persist_settings(
-                                &mut profiles,
-                                &current_game_exe,
-                                mode_idx,
-                                show_graph,
-                                show_fps,
-                                USE_BLOCK1.load(Ordering::Relaxed),
-                            );
+                            persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps);
                         } else if btn_b {
                             menu_open = false;
                             last_nav_t = Instant::now();
@@ -1687,47 +1273,26 @@ fn main() {
             }
         }
 
-        // Dispatch pending hotkey / gamepad action
         let act = PENDING_ACTION.swap(0, Ordering::Relaxed);
         match act {
             1 => {
                 if last_toggle_t.elapsed() > Duration::from_millis(300) {
                     last_toggle_t = Instant::now();
-                    if active && ramp_dir >= 0 {
-                        // Turning FG OFF: if in interpolation mode & live, smoothly ramp lag_d -> 0 via EX over 0.45s!
+                    if active {
+                        // Instant clean OFF (avoids wavy forward-extrapolation ramp on fast cameras like Forza!)
                         pulse_rumble(&mut rumble_until, 14000);
-                        if menu_open || is_idle_static || warmup_frames > 0 || !window_shown {
-                            active = false;
-                            ramp_dir = 0;
-                            lag_ramp = 1.0;
-                            if !menu_open {
-                                window_shown = false;
-                                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-                            }
-                            eprintln!("[Ally FrameGen] Toggled active=false (instant)");
-                        } else {
-                            ramp_dir = -1;
-                            eprintln!("[Ally FrameGen] Ramping FG OFF smoothly (A->EX->Off)...");
-                        }
-                    } else if active && ramp_dir < 0 {
-                        // Cancel ramp-out and ramp back in smoothly
-                        pulse_rumble(&mut rumble_until, 26000);
-                        ramp_dir = 1;
-                        eprintln!("[Ally FrameGen] Reversed ramp -> ON");
+                        active = false; ramp_dir = 0; lag_ramp = 1.0;
+                        if !menu_open { window_shown = false; unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+                        logln!("[Ally FrameGen] Toggled active=false (clean instant)");
                     } else {
-                        // Turning FG ON: start at lag_ramp=0.0 (EX, zero backward jump!) and ramp smoothly to 1.0 over 0.9s
-                        active = true;
-                        lag_ramp = 0.0;
-                        ramp_dir = 1;
+                        // Clean direct interpolation ON after 3-frame warmup (zero wavy ps_extrap bridge!)
+                        active = true; lag_ramp = 1.0; ramp_dir = 0;
                         pulse_rumble(&mut rumble_until, 26000);
-                        window_shown = false;
-                        warmup_frames = 3;
+                        window_shown = false; warmup_frames = 3;
                         capture_gen = capture_gen.wrapping_add(1);
                         stage_pending = [false; 2];
                         flow_slots = [FlowSlot::default(); 2];
-                        has_uploaded_flow = false;
-                        active_id_b = 0;
-                        has_prev_p = false;
+                        has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
                         unsafe {
                             if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
                             dup = None;
@@ -1737,37 +1302,37 @@ fn main() {
                                 }
                             }
                         }
-                        eprintln!("[Ally FrameGen] Toggled active=true (smooth EX->Interp ramp)");
+                        logln!("[Ally FrameGen] Toggled active=true (clean direct)");
                     }
                 }
             }
             2 => {
-                mode_idx = 0;
-                pulse_rumble(&mut rumble_until, 18000);
-                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
-                eprintln!("[Ally FrameGen] Mode=2X");
+                mode_idx = 0; pulse_rumble(&mut rumble_until, 18000);
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps);
+                logln!("[Ally FrameGen] Mode=2X");
             }
             3 => {
-                mode_idx = 1;
-                pulse_rumble(&mut rumble_until, 24000);
-                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps, USE_BLOCK1.load(Ordering::Relaxed));
-                eprintln!("[Ally FrameGen] Mode=3X");
+                mode_idx = 1; pulse_rumble(&mut rumble_until, 24000);
+                persist_settings(&mut profiles, &current_game_exe, mode_idx, show_graph, show_fps);
+                logln!("[Ally FrameGen] Mode=3X");
             }
-            4 => { eprintln!("[Ally FrameGen] Exiting on Ctrl+Alt+Q."); should_quit = true; }
-            5 => { split_mode = !split_mode; pulse_rumble(&mut rumble_until, 20000); eprintln!("[Ally FrameGen] Split={split_mode}"); }
+            4 => { logln!("[Ally FrameGen] Exiting on Ctrl+Alt+Q."); should_quit = true; }
+            5 => { split_mode = !split_mode; pulse_rumble(&mut rumble_until, 20000); logln!("[Ally FrameGen] Split={split_mode}"); }
             7 => {
                 autostart_on = set_autostart(!autostart_on);
                 AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
-                eprintln!("[Ally FrameGen] Autostart={autostart_on}");
+                logln!("[Ally FrameGen] Autostart={autostart_on}");
+            }
+            8 => {
+                logln!("[Ally FrameGen] Opening GitHub releases: {GITHUB_RELEASES_URL}");
+                open_github_releases();
             }
             6 => {
                 if last_toggle_t.elapsed() > Duration::from_millis(250) {
-                    menu_open = !menu_open;
-                    last_toggle_t = Instant::now();
+                    menu_open = !menu_open; last_toggle_t = Instant::now();
                     pulse_rumble(&mut rumble_until, 20000);
                     if menu_open && !active {
-                        window_shown = false;
-                        warmup_frames = 1;
+                        window_shown = false; warmup_frames = 1;
                         unsafe {
                             dup = None;
                             if let Ok(out) = adapter.EnumOutputs(0) {
@@ -1780,24 +1345,18 @@ fn main() {
                         window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                     }
-                    eprintln!("[Ally FrameGen] Menu open={menu_open}");
+                    logln!("[Ally FrameGen] Menu open={menu_open}");
                 }
             }
             _ => {}
         }
-        if should_quit {
-            break;
-        }
+        if should_quit { break; }
         if !active && !menu_open {
-            // True 0% GPU/NPU Idle: release Desktop Duplication handle so DWM has zero capture overhead!
-            if dup.is_some() {
-                dup = None;
-            }
+            if dup.is_some() { dup = None; }
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
 
-        // Update Lossless-Scaling-style FPS counter every 0.5s
         let win_dt = fps_win_t.elapsed().as_secs_f64();
         if win_dt >= 0.5 {
             disp_real_fps = ((fps_win_real as f64) / win_dt).round() as i32;
@@ -1807,15 +1366,13 @@ fn main() {
             fps_win_out = 0;
         }
 
-        // Acquire next desktop frame: 0ms non-blocking so the unified fractional clock NEVER stalls or drops game frames!
-        let acq_timeout = 0u32;
         let mut acquired_slot: usize = 0;
         let mut acquired_qpc_raw: i64 = 0;
         let acquired = unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             let hr = if let Some(ref d) = dup {
-                d.AcquireNextFrame(acq_timeout, &mut info, &mut res)
+                d.AcquireNextFrame(0, &mut info, &mut res)
             } else {
                 Err(DXGI_ERROR_ACCESS_LOST.into())
             };
@@ -1828,18 +1385,17 @@ fn main() {
                         let mut sd = D3D11_TEXTURE2D_DESC::default();
                         src_tex.GetDesc(&mut sd);
                         if sd.Width != width || sd.Height != height {
-                            eprintln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, sd.Width, sd.Height);
+                            logln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, sd.Width, sd.Height);
                             width = sd.Width;
                             height = sd.Height;
                             t_ring = std::array::from_fn(|_| {
                                 make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
                             });
                             srv_ring = std::array::from_fn(|idx| {
-                                let mut s = None;
-                                device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
-                                s.unwrap()
+                                let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
                             });
                             ctx.OMSetRenderTargets(None, None);
+                            ctx.PSSetShaderResources(0, Some(&null_srvs_8));
                             drop(rtv_back);
                             let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
                             let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
@@ -1848,17 +1404,13 @@ fn main() {
                             rtv_back = new_rtv.unwrap();
                             vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
                             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
-                            window_shown = false;
-                            warmup_frames = 3;
+                            window_shown = false; warmup_frames = 3;
                             capture_gen = capture_gen.wrapping_add(1);
-                            stage_pending = [false; 2];
-                            flow_slots = [FlowSlot::default(); 2];
-                            has_uploaded_flow = false;
-                            active_id_b = 0;
-                            has_prev_p = false;
+                            stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
+                            has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
                         }
                         let slot = ring_wr;
-                        ring_wr = (ring_wr + 1) & 3;
+                        ring_wr = (ring_wr + 1) & (RING_N - 1);
                         ctx.CopyResource(&t_ring[slot], &src_tex);
                         acquired_slot = slot;
                     }
@@ -1867,33 +1419,27 @@ fn main() {
                 has_new_pixels
             } else {
                 if hr == Err(DXGI_ERROR_ACCESS_LOST.into()) {
-                    eprintln!("[DX11] DXGI_ERROR_ACCESS_LOST -> hiding overlay, dropping dup, re-enumerating output...");
+                    logln!("[DX11] DXGI_ERROR_ACCESS_LOST -> recovering Desktop Duplication...");
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                    window_shown = false;
-                    dup = None;
+                    window_shown = false; dup = None;
                     capture_gen = capture_gen.wrapping_add(1);
-                    stage_pending = [false; 2];
-                    flow_slots = [FlowSlot::default(); 2];
-                    has_uploaded_flow = false;
-                    active_id_b = 0;
-                    has_prev_p = false;
+                    stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
+                    has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
                     std::thread::sleep(Duration::from_millis(250));
                     if let Ok(out) = adapter.EnumOutputs(0) {
                         if let Ok(desc) = out.GetDesc() {
                             let nw = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
                             let nh = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
                             if nw > 0 && nh > 0 && (nw != width || nh != height) {
-                                eprintln!("[DX11] Mode switched {}x{} -> {}x{}, resizing before re-dup!", width, height, nw, nh);
                                 width = nw; height = nh;
                                 t_ring = std::array::from_fn(|_| {
                                     make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
                                 });
                                 srv_ring = std::array::from_fn(|idx| {
-                                    let mut s = None;
-                                    device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
-                                    s.unwrap()
+                                    let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
                                 });
                                 ctx.OMSetRenderTargets(None, None);
+                                ctx.PSSetShaderResources(0, Some(&null_srvs_8));
                                 drop(rtv_back);
                                 let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
                                 let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
@@ -1906,9 +1452,8 @@ fn main() {
                         }
                         if let Ok(o1) = out.cast::<IDXGIOutput1>() {
                             if let Ok(new_dup) = o1.DuplicateOutput(&device) {
-                                dup = Some(new_dup);
-                                warmup_frames = 3;
-                                eprintln!("[DX11] Desktop Duplication recovered at {}x{}!", width, height);
+                                dup = Some(new_dup); warmup_frames = 3;
+                                logln!("[DX11] Desktop Duplication recovered at {}x{}!", width, height);
                             }
                         }
                     }
@@ -1929,12 +1474,10 @@ fn main() {
             };
             let raw_dt = now.duration_since(last_cap).as_secs_f64();
             if raw_dt > 0.200 && real_frames > 0 {
-                // Game hitch / pause (>200ms): start new generation so we NEVER warp across a freeze or pollute EMA!
                 capture_gen = capture_gen.wrapping_add(1);
                 stage_pending = [false; 2];
                 flow_slots = [FlowSlot::default(); 2];
-                active_id_b = 0;
-                has_prev_p = false;
+                active_id_b = 0; has_prev_p = false;
                 next_adaptive_tick = now;
             } else {
                 let dt = raw_dt.clamp(0.008, 0.100);
@@ -1952,12 +1495,11 @@ fn main() {
             fallback_qpc = src_qpc;
 
             if active {
-                // Enqueue async GPU Downscale F_k -> d_ring[acquired_slot] -> stage_tex[stage_wr]
                 let t_g0 = Instant::now();
                 let sw = stage_wr;
                 stage_wr ^= 1;
                 unsafe {
-                    ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
+                    ctx.PSSetShaderResources(0, Some(&null_srvs_8));
                     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     ctx.VSSetShader(&vs, None);
                     ctx.PSSetShader(&ps_down, None);
@@ -1968,10 +1510,7 @@ fn main() {
                     ctx.Draw(3, 0);
                     ctx.OMSetRenderTargets(None, None);
                     ctx.CopyResource(&stage_tex[sw], &d_ring[acquired_slot]);
-                    if pipeline_mode == 2 {
-                        // Experiment B: flush once after CopyResource so GPU starts DMA immediately!
-                        ctx.Flush();
-                    }
+                    if pipeline_mode == 2 { ctx.Flush(); }
                 }
                 gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
                 stage_id[sw] = real_frames;
@@ -1979,36 +1518,35 @@ fn main() {
                 stage_t[sw] = now;
                 stage_pending[sw] = true;
             }
+            if warmup_frames > 0 { warmup_frames -= 1; }
+        }
 
-            if warmup_frames > 0 {
-                warmup_frames -= 1;
+        // Anti-freeze Watchdog: if NPU stalls >350ms, hide topmost overlay immediately so game NEVER freezes!
+        if active && in_flight && in_flight_since.elapsed() > Duration::from_millis(350) {
+            if window_shown {
+                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                window_shown = false;
+                watchdog_hidden = true;
+                logln!("[WATCHDOG] NPU stalled >350ms -> hiding overlay so game stays responsive!");
             }
         }
 
-        // Experiment A (pipeline_mode >= 1): poll NPU completion OUTSIDE `if acquired` on every loop tick!
-        // Baseline (pipeline_mode == 0): only poll inside `if acquired`.
+        // Poll NPU worker output -> upload 3 tiny 192x128 RGBA16F textures (flowA, flowB, c_logits)!
         if active && in_flight && (pipeline_mode >= 1 || acquired) {
             if let Ok(mut res) = rx_out.try_recv() {
                 in_flight = false;
+                watchdog_hidden = false;
                 let recv_wait_ms = res.done_at.elapsed().as_secs_f64() * 1000.0;
                 std::mem::swap(&mut bgra_pool, &mut res.bgra_recycled);
-                let recycle_flow = res.flow_i16;
-                let recycle_mask = res.mask_u8;
+                let recycle_pack = res.out_pack;
 
                 if let Some(err) = res.error {
                     npu_err_streak += 1;
-                    eprintln!("[Ally FrameGen] Inference error ({npu_err_streak}/5): {err}");
+                    logln!("[Ally FrameGen] Inference error ({npu_err_streak}/5): {err}");
                     if npu_err_streak >= 5 {
-                        active = false;
-                        ramp_dir = 0;
-                        lag_ramp = 1.0;
-                        window_shown = false;
+                        active = false; ramp_dir = 0; lag_ramp = 1.0; window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-                        show_msg_box(
-                            "Ally FrameGen — Inference Error",
-                            &format!("NPU inference failed repeatedly and FrameGen was paused:\n\n{err}\n\nYour game remains running. Check that the ONNX models match this version of Ally FrameGen."),
-                            true,
-                        );
+                        show_msg_box("Ally FrameGen DualPyr — Inference Error", &format!("NPU inference failed repeatedly:\n\n{err}"), true);
                         npu_err_streak = 0;
                     }
                 } else {
@@ -2017,13 +1555,9 @@ fn main() {
 
                 if res.gen == capture_gen && res.ready {
                     is_idle_static = res.is_static;
-                    if res.is_static {
-                        static_since.get_or_insert_with(Instant::now);
-                    } else {
-                        static_since = None;
-                    }
+                    if res.is_static { static_since.get_or_insert_with(Instant::now); } else { static_since = None; }
                     let find_slot = |gid: u64, fid: u64| -> Option<usize> {
-                        (0..4).find(|&s| ring_gen[s] == gid && ring_id[s] == fid && fid > 0)
+                        (0..RING_N).find(|&s| ring_gen[s] == gid && ring_id[s] == fid && fid > 0)
                     };
                     if res.is_static {
                         if let Some(sb) = find_slot(res.gen, res.pair_b) {
@@ -2038,10 +1572,11 @@ fn main() {
                             npu_ms_sum += res.npu_ms;
                             npu_runs += 1;
                             npu_win_sum += res.npu_ms;
+                            npu_only_win_sum += res.npu_only_ms;
+                            cpu_glue_win_sum += res.cpu_glue_ms;
                             npu_win_cnt += 1;
                             recv_wait_sum += recv_wait_ms;
 
-                            // Pick free flow_ref slot (never overwrite currently displaying slot in 2-slot mode!)
                             let wr_f = if !use_two_slots {
                                 0
                             } else if !flow_slots[0].valid {
@@ -2052,46 +1587,24 @@ fn main() {
                                 last_disp_flow_slot ^ 1
                             };
 
-                            unsafe {
-                                let mut m_f = D3D11_MAPPED_SUBRESOURCE::default();
-                                ctx.Map(&tex_flow, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_f)).unwrap();
-                                let f_pitch = m_f.RowPitch as usize;
-                                for y in 0..FLOW_H {
+                            // Upload 3 tiny 192x128 RGBA16F maps (half bandwidth vs RGBA32F, ZERO GPU prep passes!)
+                            let upload_rgba16f = |tex: &ID3D11Texture2D, src: &[u16]| unsafe {
+                                let mut mp = D3D11_MAPPED_SUBRESOURCE::default();
+                                ctx.Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mp)).unwrap();
+                                let pitch = mp.RowPitch as usize;
+                                for y in 0..OUT_H {
                                     std::ptr::copy_nonoverlapping(
-                                        recycle_flow.as_ptr().add(y * FLOW_W * 4) as *const u8,
-                                        (m_f.pData as *mut u8).add(y * f_pitch),
-                                        FLOW_W * 8,
+                                        src.as_ptr().add(y * OUT_W * 4) as *const u8,
+                                        (mp.pData as *mut u8).add(y * pitch),
+                                        OUT_W * 8,
                                     );
                                 }
-                                ctx.Unmap(&tex_flow, 0);
+                                ctx.Unmap(tex, 0);
+                            };
+                            upload_rgba16f(&tex_fl_a[wr_f], &recycle_pack[0..OUT_HW * 4]);
+                            upload_rgba16f(&tex_fl_b[wr_f], &recycle_pack[OUT_HW * 4..2 * OUT_HW * 4]);
+                            upload_rgba16f(&tex_c_lg[wr_f], &recycle_pack[2 * OUT_HW * 4..3 * OUT_HW * 4]);
 
-                                let mut m_m = D3D11_MAPPED_SUBRESOURCE::default();
-                                ctx.Map(&tex_mask, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_m)).unwrap();
-                                let m_pitch = m_m.RowPitch as usize;
-                                for y in 0..FLOW_H {
-                                    std::ptr::copy_nonoverlapping(
-                                        recycle_mask.as_ptr().add(y * FLOW_W),
-                                        (m_m.pData as *mut u8).add(y * m_pitch),
-                                        FLOW_W,
-                                    );
-                                }
-                                ctx.Unmap(&tex_mask, 0);
-
-                                // Unbind SRVs (t0..t5) before binding flow_ref[wr_f] / d_ring as RTV (avoids D3D11 SRV/RTV hazard!)
-                                ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
-                                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                                ctx.VSSetShader(&vs, None);
-                                ctx.PSSetShader(&ps_refine, None);
-                                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                                ctx.PSSetShaderResources(0, Some(&[
-                                    Some(srv_d_ring[sa].clone()), Some(srv_d_ring[sb].clone()),
-                                    Some(srv_flow.clone()), Some(srv_mask.clone()),
-                                ]));
-                                ctx.RSSetViewports(Some(&[vp_ref]));
-                                ctx.OMSetRenderTargets(Some(&[Some(rtv_flow_ref[wr_f].clone()), Some(rtv_mask_ref[wr_f].clone())]), None);
-                                ctx.Draw(3, 0);
-                                ctx.OMSetRenderTargets(None, None);
-                            }
                             flow_slots[wr_f] = FlowSlot {
                                 valid: true,
                                 gen: res.gen,
@@ -2112,16 +1625,13 @@ fn main() {
                         }
                     }
                 }
-                flow_pool = recycle_flow;
-                mask_pool = recycle_mask;
+                pack_pool = recycle_pack;
             }
         }
 
-        // Experiment B (pipeline_mode == 2): poll pending staging slot OUTSIDE `if acquired`!
-        // Baseline / Experiment A (pipeline_mode <= 1): read previous staging slot inside `if acquired` only.
+        // Dispatch next staged 384x256 BGRA frame to NPU worker
         if active && !in_flight && (pipeline_mode == 2 || acquired) {
             let pick_slot = if pipeline_mode == 2 {
-                // Pick the newest pending slot of current generation
                 match (stage_pending[0] && stage_gen[0] == capture_gen, stage_pending[1] && stage_gen[1] == capture_gen) {
                     (true, true) => Some(if stage_id[0] >= stage_id[1] { 0 } else { 1 }),
                     (true, false) => Some(0),
@@ -2129,7 +1639,6 @@ fn main() {
                     (false, false) => None,
                 }
             } else {
-                // Previous staging slot (the one NOT just written on this acquire)
                 let prev_s = stage_wr;
                 if stage_pending[prev_s] && stage_gen[prev_s] == capture_gen { Some(prev_s) } else { None }
             };
@@ -2156,7 +1665,6 @@ fn main() {
                 if mapped_ok {
                     let sent_id = stage_id[sr];
                     let sent_gen = stage_gen[sr];
-                    // Clear all pending staging slots <= sent_id in same generation (strict monotonic NPU input!)
                     for k in 0..2 {
                         if stage_pending[k] && stage_gen[k] == sent_gen && stage_id[k] <= sent_id {
                             stage_pending[k] = false;
@@ -2165,20 +1673,18 @@ fn main() {
                     stage_wait_sum += stage_t[sr].elapsed().as_secs_f64() * 1000.0;
                     stage_wait_cnt += 1;
                     if bgra_pool.len() != ENC_W * ENC_H * 4 { bgra_pool.resize(ENC_W * ENC_H * 4, 0); }
-                    if flow_pool.len() != FLOW_H * FLOW_W * 4 { flow_pool.resize(FLOW_H * FLOW_W * 4, 0); }
-                    if mask_pool.len() != FLOW_H * FLOW_W { mask_pool.resize(FLOW_H * FLOW_W, 128); }
+                    if pack_pool.len() != OUT_PACK_LEN { pack_pool.resize(OUT_PACK_LEN, 0); }
                     let send_bgra = std::mem::take(&mut bgra_pool);
-                    let send_flow = std::mem::take(&mut flow_pool);
-                    let send_mask = std::mem::take(&mut mask_pool);
-                    if tx_in.send((sent_gen, sent_id, send_bgra, send_flow, send_mask)).is_ok() {
+                    let send_pack = std::mem::take(&mut pack_pool);
+                    if tx_in.send((sent_gen, sent_id, send_bgra, send_pack)).is_ok() {
                         in_flight = true;
+                        in_flight_since = Instant::now();
                     }
                 }
             }
         }
 
-        // UNIFIED Fractional-Clock Pacing for ALL modes (2X / 3X / A72 / A90 / A120):
-        // Decoupled smooth clock absorbs uneven UE5 frametimes (zero 1.9ms/30ms sawtooth spikes, zero 30/60 runaway!).
+        // Unified Fractional-Clock Pacing & 1-Pass 4-Tap Present
         if warmup_frames == 0 && (has_uploaded_flow || !active || real_frames > 0) {
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, 120.0);
             let static_throttle = active
@@ -2188,8 +1694,6 @@ fn main() {
             let target_fps: f64 = if !active {
                 base_fps.clamp(24.0, 60.0)
             } else if static_throttle {
-                // Confirmed static screen (>0.6s, pause/map/inventory): throttle repeated Presents to 30Hz (saves ~70% GPU idle draw)
-                // while keeping DXGI capture + XInput polling responsive (<=4ms wakeup)!
                 30.0
             } else {
                 match mode_idx {
@@ -2211,30 +1715,23 @@ fn main() {
                     graph_ring[63] = ft_ms;
                 }
 
-                // Update smooth EX <-> Interp lag ramp on enable/disable (zero backward jump / zero disable snap!)
                 let tick_dt_s = (ft_ms as f64 / 1000.0).clamp(0.001, 0.050);
                 if ramp_dir > 0 && window_shown {
                     lag_ramp = (lag_ramp + tick_dt_s / 0.90).min(1.0);
-                    if lag_ramp >= 1.0 {
-                        ramp_dir = 0;
-                    }
+                    if lag_ramp >= 1.0 { ramp_dir = 0; }
                 } else if ramp_dir < 0 {
                     lag_ramp = (lag_ramp - tick_dt_s / 0.45).max(0.0);
                     if lag_ramp <= 0.0 {
-                        active = false;
-                        ramp_dir = 0;
-                        lag_ramp = 1.0;
+                        active = false; ramp_dir = 0; lag_ramp = 1.0;
                         if !menu_open {
                             window_shown = false;
                             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-                            eprintln!("[Ally FrameGen] Smooth ramp-out complete (active=false)");
+                            logln!("[Ally FrameGen] Smooth ramp-out complete (active=false)");
                             continue;
                         }
-                        eprintln!("[Ally FrameGen] Smooth ramp-out complete (active=false, menu open)");
                     }
                 }
 
-                // Unified QPC Scene Timeline (S = now_s - eff_lag) + 2-slot pair selection with ring-eviction check!
                 let now_s = qpc_now_s();
                 let eff_lag = lag_d_s * lag_ramp;
                 let s_now = now_s - eff_lag;
@@ -2245,16 +1742,11 @@ fn main() {
                     if fs.valid && fs.gen == capture_gen {
                         let ok_a = ring_gen[fs.slot_a] == fs.gen && ring_id[fs.slot_a] == fs.id_a;
                         let ok_b = ring_gen[fs.slot_b] == fs.gen && ring_id[fs.slot_b] == fs.id_b;
-                        if ok_a && ok_b {
-                            alive[idx] = true;
-                        } else {
-                            flow_slots[idx].valid = false;
-                            mot_evictions += 1;
-                        }
+                        if ok_a && ok_b { alive[idx] = true; }
+                        else { flow_slots[idx].valid = false; mot_evictions += 1; }
                     }
                 }
 
-                // Select pair by S: prefer [qpc_a, qpc_b) containing S (latest qpc_a on overlap)
                 let mut chosen: Option<usize> = None;
                 for idx in 0..n_slots {
                     if alive[idx] && flow_slots[idx].qpc_a <= s_now && s_now < flow_slots[idx].qpc_b {
@@ -2265,7 +1757,6 @@ fn main() {
                     }
                 }
                 if chosen.is_none() {
-                    // Gap / out-of-range rule: prefer latest alive pair with qpc_b <= s_now (hold qpc_b, NEVER jump forward!).
                     let mut best_past: Option<usize> = None;
                     let mut best_earliest: Option<usize> = None;
                     for idx in 0..n_slots {
@@ -2284,7 +1775,6 @@ fn main() {
                     chosen = best_past.or(best_earliest);
                 }
 
-                // Latest alive flow slot (used for EX120 and for seamless EX <-> Interp ramp bridging!)
                 let mut best_latest: Option<usize> = None;
                 for idx in 0..n_slots {
                     if !alive[idx] { continue; }
@@ -2297,15 +1787,10 @@ fn main() {
                 let use_ex_bridge = ramp_dir != 0 && best_latest.map(|fi| s_now > flow_slots[fi].qpc_b).unwrap_or(false);
 
                 let (disp_sa, disp_sb, disp_fslot, alpha, mode, p_now) = if use_ex_bridge {
-                    // Brief forward extrapolation bridge ONLY during smooth enable/disable ramp!
                     if let Some(fi) = best_latest {
                         last_disp_flow_slot = fi;
                         let fs = flow_slots[fi];
-                        let (base_slot, base_qpc) = if s_now >= fallback_qpc {
-                            (fallback_slot, fallback_qpc)
-                        } else {
-                            (fs.slot_b, fs.qpc_b)
-                        };
+                        let (base_slot, base_qpc) = if s_now >= fallback_qpc { (fallback_slot, fallback_qpc) } else { (fs.slot_b, fs.qpc_b) };
                         let elapsed = (s_now - base_qpc).max(0.0);
                         let beta = (elapsed / ema_dt_s.max(0.008)).clamp(0.0, 0.90) as f32;
                         let prev_sa = if fs.slot_a != base_slot { fs.slot_a } else { fs.slot_b };
@@ -2322,13 +1807,9 @@ fn main() {
                     let fs = flow_slots[fi];
                     let span = (fs.qpc_b - fs.qpc_a).max(0.0);
                     let a = if span > 0.004 && span < 0.120 {
-                        if s_now < fs.qpc_a {
-                            mot_early_clamps += 1;
-                        }
+                        if s_now < fs.qpc_a { mot_early_clamps += 1; }
                         ((s_now - fs.qpc_a) / span).clamp(0.0, 1.0) as f32
-                    } else {
-                        1.0
-                    };
+                    } else { 1.0 };
                     let mut m = if !active || is_idle_static || fs.scene_cut || a >= 0.96 {
                         1
                     } else if a <= 0.04 {
@@ -2341,12 +1822,8 @@ fn main() {
                         1 => fs.qpc_b,
                         _ => fs.qpc_a + (a as f64) * span,
                     };
-                    // Strict intra-generation monotonic P guard (honest P == chosen texture QPC!)
-                    // Only enforce during steady-state interpolation (ramp_dir == 0); never jump to fallback_qpc
-                    // (which is ~66ms ahead of s_now and would create an infinite feedback lock!).
                     if ramp_dir == 0 && has_prev_p && p < prev_p_s - 0.0005 {
-                        m = 1;
-                        p = fs.qpc_b;
+                        m = 1; p = fs.qpc_b;
                         (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
                     } else {
                         (fs.slot_a, fs.slot_b, fi, a, m, p)
@@ -2356,8 +1833,7 @@ fn main() {
                     (fallback_slot, fallback_slot, 0, 1.0, 1, fallback_qpc)
                 };
 
-                let cur_flags = (if USE_BLOCK1.load(Ordering::Relaxed) { 1 } else { 0 })
-                    | (if active { 2 } else { 0 })
+                let cur_flags = (if active { 2 } else { 0 })
                     | (if show_graph { 8 } else { 0 })
                     | (if autostart_on { 16 } else { 0 });
 
@@ -2369,37 +1845,14 @@ fn main() {
                         let dp = p_now - prev_p_s;
                         let ds = s_now - prev_s_s;
                         let err_ms = (dp - ds).abs() * 1000.0;
-                        if mot_errs.len() < 512 {
-                            mot_errs.push(err_ms);
-                        }
-                        if !is_idle_static && dp.abs() < 0.0005 {
-                            mot_repeats += 1;
-                        }
+                        if mot_errs.len() < 512 { mot_errs.push(err_ms); }
+                        if !is_idle_static && dp.abs() < 0.0005 { mot_repeats += 1; }
                     }
-                    if use_ex_bridge {
-                        // Do not poison steady-state interpolation monotonic guard with extrapolated future P
-                        has_prev_p = false;
-                    } else if chosen.is_some() {
-                        prev_p_s = p_now;
-                        prev_s_s = s_now;
-                        has_prev_p = true;
-                    }
+                    if use_ex_bridge { has_prev_p = false; }
+                    else if chosen.is_some() { prev_p_s = p_now; prev_s_s = s_now; has_prev_p = true; }
                 }
 
                 unsafe {
-                    ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
-                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                    ctx.VSSetShader(&vs, None);
-                    ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                    ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
-                    ctx.RSSetViewports(Some(&[vp_full]));
-                    ctx.PSSetShader(if mode == 1 || mode == 2 { &ps_copy } else { &ps_warp }, None);
-                    ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&[
-                        Some(srv_ring[disp_sa].clone()), Some(srv_ring[disp_sb].clone()),
-                        Some(srv_flow_ref[disp_fslot].clone()), Some(srv_mask_ref[disp_fslot].clone()),
-                        Some(srv_d_ring[disp_sa].clone()), Some(srv_d_ring[disp_sb].clone()),
-                    ]));
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
                     ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
                     *(m_cb.pData as *mut ParamsCB) = ParamsCB {
@@ -2414,12 +1867,86 @@ fn main() {
                         menu_open: if menu_open { 1 } else { 0 },
                         menu_sel,
                         flags: cur_flags,
+                        ver: parse_app_version(APP_VERSION),
                         graph: graph_ring,
                     };
                     ctx.Unmap(&cb, 0);
-                    ctx.Draw(3, 0);
+
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ctx.VSSetShader(&vs, None);
+                    ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                    ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                    ctx.PSSetShaderResources(0, Some(&null_srvs_8));
+                    ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
+                    ctx.RSSetViewports(Some(&[vp_full]));
+
+                    if mode == 1 || mode == 2 || !active {
+                        ctx.PSSetShader(&ps_copy, None);
+                        ctx.PSSetShaderResources(0, Some(&[
+                            Some(srv_ring[disp_sa].clone()),
+                            Some(srv_ring[disp_sb].clone()),
+                        ]));
+                        ctx.Draw(3, 0);
+                    } else if mode == 3 {
+                        ctx.PSSetShader(&ps_extrap, None);
+                        ctx.PSSetShaderResources(0, Some(&[
+                            Some(srv_ring[disp_sa].clone()),
+                            Some(srv_ring[disp_sb].clone()),
+                            Some(srv_fl_a[disp_fslot].clone()),
+                            None,
+                            None,
+                            Some(srv_d_ring[disp_sb].clone()),
+                        ]));
+                        ctx.Draw(3, 0);
+                    } else {
+                        // SINGLE-PASS 4-TAP CLAMP DUAL-LAYER COMPOSITE + 1:1 THIN HUD/CROSSHAIR LOCK
+                        let t_g0 = Instant::now();
+                        ctx.PSSetShader(&ps_dualpyr_4tap, None);
+                        ctx.PSSetShaderResources(0, Some(&[
+                            Some(srv_ring[disp_sa].clone()),
+                            Some(srv_ring[disp_sb].clone()),
+                            Some(srv_fl_a[disp_fslot].clone()),
+                            Some(srv_fl_b[disp_fslot].clone()),
+                            Some(srv_c_lg[disp_fslot].clone()),
+                            Some(srv_d_ring[disp_sb].clone()),
+                            Some(srv_d_ring[disp_sa].clone()),
+                        ]));
+                        ctx.Draw(3, 0);
+                        gpu_ms_sum += t_g0.elapsed().as_secs_f64() * 1000.0;
+
+                        if !dump_prefix.is_empty() && !dumped_frame {
+                            interp_frames_seen += 1;
+                            if interp_frames_seen >= 25 && alpha > 0.25 && alpha < 0.75 {
+                                dumped_frame = true;
+                                let dump_tex = |tex: &ID3D11Texture2D, path: &str| {
+                                    let stg = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
+                                    ctx.CopyResource(&stg, tex);
+                                    let mut mp = D3D11_MAPPED_SUBRESOURCE::default();
+                                    if ctx.Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut mp)).is_ok() {
+                                        let mut buf = vec![0u8; (width * height * 4) as usize];
+                                        let pitch = mp.RowPitch as usize;
+                                        for y in 0..height as usize {
+                                            std::ptr::copy_nonoverlapping(
+                                                (mp.pData as *const u8).add(y * pitch),
+                                                buf.as_mut_ptr().add(y * (width as usize) * 4),
+                                                (width as usize) * 4,
+                                            );
+                                        }
+                                        ctx.Unmap(&stg, 0);
+                                        let _ = std::fs::write(path, &buf);
+                                    }
+                                };
+                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
+                                dump_tex(&t_ring[disp_sa], &format!("{dump_prefix}_a.bgra"));
+                                dump_tex(&t_ring[disp_sb], &format!("{dump_prefix}_b.bgra"));
+                                dump_tex(&bb, &format!("{dump_prefix}_mid.bgra"));
+                                logln!("[DUMP] Saved live {width}x{height} interpolated frame (alpha={alpha:.3}) -> {dump_prefix}_*.bgra");
+                            }
+                        }
+                    }
+
                     let _ = swap_chain.Present(0, present_flags);
-                    if !window_shown && (active || menu_open) {
+                    if !window_shown && !watchdog_hidden && (active || menu_open) {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         window_shown = true;
@@ -2435,26 +1962,22 @@ fn main() {
                 }
 
                 if lat_log_t.elapsed() >= Duration::from_secs(2) && scene_age_cnt > 0 {
-                    let pname = match pipeline_mode { 0 => "BASE", 1 => "EXP_A", _ => "EXP_AB" };
                     let avg_age = scene_age_sum / scene_age_cnt as f64;
-                    let avg_npu_w = if npu_win_cnt > 0 { npu_win_sum / npu_win_cnt as f64 } else { 0.0 };
+                    let avg_tot = if npu_win_cnt > 0 { npu_win_sum / npu_win_cnt as f64 } else { 0.0 };
+                    let avg_npu = if npu_win_cnt > 0 { npu_only_win_sum / npu_win_cnt as f64 } else { 0.0 };
+                    let avg_cpu = if npu_win_cnt > 0 { cpu_glue_win_sum / npu_win_cnt as f64 } else { 0.0 };
                     let avg_recv_w = if npu_win_cnt > 0 { recv_wait_sum / npu_win_cnt as f64 } else { 0.0 };
                     let avg_stage_w = if stage_wait_cnt > 0 { stage_wait_sum / stage_wait_cnt as f64 } else { 0.0 };
                     mot_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     let p95_err = if !mot_errs.is_empty() { mot_errs[(mot_errs.len() * 95 / 100).min(mot_errs.len() - 1)] } else { 0.0 };
-                    let max_err = mot_errs.last().copied().unwrap_or(0.0);
-                    eprintln!(
-                        "[LAT] pipe={pname} slots={n_slots} real={disp_real_fps} out={disp_out_fps} age={avg_age:.1}ms npu={avg_npu_w:.2}ms recv={avg_recv_w:.2}ms stage={avg_stage_w:.2}ms | mot_p95={p95_err:.2}ms mot_max={max_err:.2}ms rep={mot_repeats}/{scene_age_cnt} early={mot_early_clamps} evict={mot_evictions}"
+                    logln!(
+                        "[LAT] DualPyr-v4-Fast(3-call 4-tap) real={disp_real_fps} out={disp_out_fps} age={avg_age:.1}ms flow={avg_tot:.2}ms (npu={avg_npu:.2}+cpu={avg_cpu:.2}) recv={avg_recv_w:.2}ms stage={avg_stage_w:.2}ms | mot_p95={p95_err:.2}ms rep={mot_repeats}/{scene_age_cnt} early={mot_early_clamps} evict={mot_evictions}"
                     );
                     lat_log_t = Instant::now();
                     scene_age_sum = 0.0; scene_age_cnt = 0;
-                    npu_win_sum = 0.0; npu_win_cnt = 0;
-                    recv_wait_sum = 0.0;
-                    stage_wait_sum = 0.0; stage_wait_cnt = 0;
-                    mot_errs.clear();
-                    mot_repeats = 0;
-                    mot_early_clamps = 0;
-                    mot_evictions = 0;
+                    npu_win_sum = 0.0; npu_only_win_sum = 0.0; cpu_glue_win_sum = 0.0; npu_win_cnt = 0;
+                    recv_wait_sum = 0.0; stage_wait_sum = 0.0; stage_wait_cnt = 0;
+                    mot_errs.clear(); mot_repeats = 0; mot_early_clamps = 0; mot_evictions = 0;
                 }
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
@@ -2462,7 +1985,6 @@ fn main() {
                 let cap_sleep = if waiting_stage {
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(2))
                 } else if static_throttle {
-                    // Keep DXGI capture & gamepad responsive (<=4ms) even while Present is throttled to 30Hz!
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(4))
                 } else {
                     rem.saturating_sub(Duration::from_micros(300))
@@ -2483,20 +2005,18 @@ fn main() {
 
     let total_s = t_start.elapsed().as_secs_f64();
     let avg_npu = if npu_runs > 0 { npu_ms_sum / npu_runs as f64 } else { 0.0 };
-    let avg_gpu = if npu_runs > 0 { gpu_ms_sum / npu_runs as f64 } else { 0.0 };
+    let avg_gpu = if out_frames > 0 { gpu_ms_sum / out_frames as f64 } else { 0.0 };
     let json = format!(
-        "{{\"ok\":true,\"duration_s\":{:.2},\"resolution\":[{},{}],\"real_captured_fps\":{:.1},\"output_displayed_fps\":{:.1},\"avg_npu_ms\":{:.2},\"avg_gpu_ms\":{:.2}}}",
+        "{{\"ok\":true,\"engine\":\"dualpyr_v4_fast_4tap\",\"duration_s\":{:.2},\"resolution\":[{},{}],\"real_captured_fps\":{:.1},\"output_displayed_fps\":{:.1},\"avg_flow_ms\":{:.2},\"avg_gpu_submit_ms\":{:.2}}}",
         total_s, width, height, real_frames as f64 / total_s, out_frames as f64 / total_s, avg_npu, avg_gpu
     );
-    println!("RUST_NPU_STATS: {json}");
+    logln!("RUST_NPU_STATS: {json}");
     if !stats_out.is_empty() {
         let _ = std::fs::write(&stats_out, &json);
     }
 
     unsafe {
-        for &(id, _, _) in &hotkeys {
-            let _ = UnregisterHotKey(hwnd, id);
-        }
+        for &(id, _, _) in &hotkeys { let _ = UnregisterHotKey(hwnd, id); }
         if let Some(h) = hi_timer { let _ = CloseHandle(h); }
         if let Some(ev) = npu_event { let _ = CloseHandle(ev); }
         remove_tray_icon(hwnd);
@@ -2510,7 +2030,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_profiles_handles_all_modes_and_ignores_legacy_sharp() {
+    fn params_cb_is_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<ParamsCB>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ParamsCB>(), 320);
+    }
+
+    #[test]
+    fn all_dualpyr_hlsl_shaders_compile_cleanly() {
+        let entries: [(&str, PCSTR, PCSTR); 5] = [
+            ("vs_main", s!("vs_main"), s!("vs_5_0")),
+            ("ps_downscale", s!("ps_downscale"), s!("ps_5_0")),
+            ("ps_copy", s!("ps_copy"), s!("ps_5_0")),
+            ("ps_extrap", s!("ps_extrap"), s!("ps_5_0")),
+            ("ps_dualpyr_4tap", s!("ps_dualpyr_4tap"), s!("ps_5_0")),
+        ];
+        for (name, entry, target) in entries {
+            let bc = compile_shader(entry, target);
+            assert!(bc.len() > 64, "Shader {name} bytecode unexpectedly small");
+        }
+    }
+
+    #[test]
+    fn parse_app_version_handles_semver_and_prerelease() {
+        assert_eq!(parse_app_version("0.5.0"), [0, 5, 0, 0]);
+        assert_eq!(parse_app_version("1.12.3-rc.1"), [1, 12, 3, 0]);
+        assert_eq!(parse_app_version(APP_VERSION), [0, 5, 0, 0]);
+    }
+
+    #[test]
+    fn parse_profiles_handles_all_modes_and_ignores_legacy_fields() {
         let ini = "
 # comment
 [GameA.exe]
@@ -2524,7 +2072,6 @@ use_b1=1
 mode_idx=99
 show_graph=1
 show_fps=0
-use_b1=0
 ";
         let p = parse_profiles_str(ini);
         assert_eq!(p.len(), 2);
@@ -2532,13 +2079,11 @@ use_b1=0
         assert_eq!(a.mode_idx, 6);
         assert!(!a.show_graph);
         assert_eq!(a.show_fps, 1);
-        assert!(a.use_b1);
 
         let b = p.get("gameb.exe").unwrap();
-        assert_eq!(b.mode_idx, 6); // clamped to 0..=6
+        assert_eq!(b.mode_idx, 6);
         assert!(b.show_graph);
         assert_eq!(b.show_fps, 0);
-        assert!(!b.use_b1);
     }
 
     #[test]

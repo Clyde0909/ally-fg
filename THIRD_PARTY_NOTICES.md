@@ -1,6 +1,8 @@
 # Third-Party Notices
 
-Ally FrameGen incorporates or links against the following third-party open-source components:
+Ally FrameGen's Rust application source code (`ally_fg.exe`, HLSL shaders, and NPU host runner) is original clean-room code licensed under the [MIT License](LICENSE).
+
+Ally FrameGen incorporates or distributes the following third-party components and pretrained model weights:
 
 ## Runtime Components (distributed in release runtime packages)
 
@@ -9,9 +11,10 @@ Ally FrameGen incorporates or links against the following third-party open-sourc
    - License: MIT License (`https://github.com/microsoft/onnxruntime/blob/main/LICENSE`)
    - Third-party notices: `https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt`
 
-2. **RIFE (Real-Time Intermediate Flow Estimation — Practical-RIFE v4.25 Lite)**
-   - Copyright (c) 2020–2025 Zhewei Huang / Megvii Research (`https://github.com/hzwer/Practical-RIFE`)
-   - License: MIT License (`https://github.com/hzwer/Practical-RIFE/blob/main/LICENSE`)
+2. **AllyFG-DualPyr v4-Fast Pretrained Weights (`v4_enc_ctx.onnx`, `v4_coarse_ctx.onnx`, `v4_ref4_ctx.onnx`)**
+   - Architecture and training code: clean-room implementation (MIT License).
+   - Pretrained weights distributed with v0.5.0 were trained using gameplay sequences from **D2E-Original** (`https://huggingface.co/datasets/open-world-agents/D2E-Original`, licensed under **CC BY-NC 4.0**).
+   - Accordingly, the v0.5.0 pretrained `.onnx` model weights are distributed under **CC BY-NC 4.0** (free for personal, non-commercial use and redistribution with attribution; commercial use of these specific `.onnx` weight files is not permitted). Future releases retrained exclusively on permissively licensed data will ship under MIT.
 
 ## Rust Crates (compiled into `ally_fg.exe`, see `Cargo.lock`)
 

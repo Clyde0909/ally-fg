@@ -68,7 +68,7 @@ In a game, try a slow camera turn. At **40 captured FPS**, the default **2X** mo
 | Compare both views side by side | Choose **SPLIT** in the menu | Ctrl + Alt + C |
 | Quit the app | — | Ctrl + Alt + Q |
 
-Right-click the icon in the Windows system tray to toggle frame generation, open the menu or quit.
+Right-click the icon in the Windows system tray to check the installed version, toggle frame generation, open the menu, open GitHub Releases to check for updates, or quit.
 
 </details>
 
@@ -148,8 +148,9 @@ Check that the runtime ZIP is extracted and the files below are in the same fold
 ```text
 ally_fg.exe
 onnxruntime.dll
-rife_encode_384x224_ctx.onnx
-rife_block0_384x224_ctx.onnx
+v4_enc_ctx.onnx
+v4_coarse_ctx.onnx
+v4_ref4_ctx.onnx
 ```
 
 **Can I use it in multiplayer games?**
