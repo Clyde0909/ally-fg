@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod ort_npu;
 
 use ort_npu::{NpuFlowEngine, DUALPYR_MODEL_FILES, ENC_H, ENC_W, OUT_H, OUT_HW, OUT_PACK_LEN, OUT_W};
@@ -824,7 +825,7 @@ fn main() {
     }
 
     // 2. Create D3D11 Device + DXGI Desktop Duplication
-    let (device, ctx, adapter, mut dup, mut width, mut height) = unsafe {
+    let (device, ctx, mut desktop, mut width, mut height) = unsafe {
         let mut dev = None;
         let mut ctx = None;
         let fl = [D3D_FEATURE_LEVEL_11_0];
@@ -841,14 +842,9 @@ fn main() {
         if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
             let _ = dxgi_dev1.SetMaximumFrameLatency(1);
         }
-        let adapter: IDXGIAdapter = dxgi_dev.GetAdapter().unwrap();
-        let output: IDXGIOutput = adapter.EnumOutputs(0).unwrap();
-        let output1: IDXGIOutput1 = output.cast().unwrap();
-        let desc = output.GetDesc().unwrap();
-        let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
-        let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
-        let dup = output1.DuplicateOutput(&dev).expect("DuplicateOutput failed");
-        (dev, ctx, adapter, Some(dup), w, h)
+        let desktop = capture::Desktop::open(&dev).expect("DuplicateOutput failed");
+        let (w, h) = desktop.size;
+        (dev, ctx, Some(desktop), w, h)
     };
     logln!("[DX11] Desktop Duplication ready: {width}x{height}");
 
@@ -1314,12 +1310,7 @@ fn main() {
                         has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
                         unsafe {
                             if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
-                            dup = None;
-                            if let Ok(out) = adapter.EnumOutputs(0) {
-                                if let Ok(o1) = out.cast::<IDXGIOutput1>() {
-                                    if let Ok(new_dup) = o1.DuplicateOutput(&device) { dup = Some(new_dup); }
-                                }
-                            }
+                            desktop = None;
                         }
                         logln!("[Ally FrameGen] Toggled active=true (clean direct)");
                     }
@@ -1352,14 +1343,7 @@ fn main() {
                     pulse_rumble(&mut rumble_until, 20000);
                     if menu_open && !active {
                         window_shown = false; warmup_frames = 1;
-                        unsafe {
-                            dup = None;
-                            if let Ok(out) = adapter.EnumOutputs(0) {
-                                if let Ok(o1) = out.cast::<IDXGIOutput1>() {
-                                    if let Ok(new_dup) = o1.DuplicateOutput(&device) { dup = Some(new_dup); }
-                                }
-                            }
-                        }
+                        desktop = None;
                     } else if !menu_open && !active {
                         window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
@@ -1371,7 +1355,7 @@ fn main() {
         }
         if should_quit { break; }
         if !active && !menu_open {
-            if dup.is_some() { dup = None; }
+            desktop = None;
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
@@ -1385,101 +1369,65 @@ fn main() {
             fps_win_out = 0;
         }
 
-        let mut acquired_slot: usize = 0;
-        let mut acquired_qpc_raw: i64 = 0;
-        let acquired = unsafe {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut res: Option<IDXGIResource> = None;
-            let hr = if let Some(ref d) = dup {
-                d.AcquireNextFrame(0, &mut info, &mut res)
-            } else {
-                Err(DXGI_ERROR_ACCESS_LOST.into())
-            };
-            if hr.is_ok() {
-                let has_new_pixels = info.AccumulatedFrames > 0;
-                if has_new_pixels {
-                    acquired_qpc_raw = info.LastPresentTime;
-                    if let Some(r) = res {
-                        let src_tex: ID3D11Texture2D = r.cast().unwrap();
-                        let mut sd = D3D11_TEXTURE2D_DESC::default();
-                        src_tex.GetDesc(&mut sd);
-                        if sd.Width != width || sd.Height != height {
-                            logln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, sd.Width, sd.Height);
-                            width = sd.Width;
-                            height = sd.Height;
-                            t_ring = std::array::from_fn(|_| {
-                                make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                            });
-                            srv_ring = std::array::from_fn(|idx| {
-                                let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                            });
-                            ctx.OMSetRenderTargets(None, None);
-                            ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                            drop(rtv_back);
-                            let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                            let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                            let mut new_rtv = None;
-                            device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                            rtv_back = new_rtv.unwrap();
-                            vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
-                            window_shown = false; warmup_frames = 3;
-                            capture_gen = capture_gen.wrapping_add(1);
-                            stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
-                            has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
-                        }
-                        let slot = ring_wr;
-                        ring_wr = (ring_wr + 1) & (RING_N - 1);
-                        ctx.CopyResource(&t_ring[slot], &src_tex);
-                        acquired_slot = slot;
-                    }
-                }
-                if let Some(ref d) = dup { let _ = d.ReleaseFrame(); }
-                has_new_pixels
-            } else {
-                if hr == Err(DXGI_ERROR_ACCESS_LOST.into()) {
-                    logln!("[DX11] DXGI_ERROR_ACCESS_LOST -> recovering Desktop Duplication...");
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    window_shown = false; dup = None;
+        if desktop.is_none() {
+            desktop = capture::Desktop::open(&device).ok();
+            if desktop.is_none() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        }
+        let frame = match desktop.as_ref().unwrap().next_frame() {
+            Ok(frame) => frame,
+            Err(err) => {
+                logln!("[DX11] Capture lost: {err}, retrying");
+                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                desktop = None;
+                window_shown = false;
+                warmup_frames = 3;
+                capture_gen = capture_gen.wrapping_add(1);
+                stage_pending = [false; 2];
+                flow_slots = [FlowSlot::default(); 2];
+                has_uploaded_flow = false;
+                active_id_b = 0;
+                has_prev_p = false;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        let acquired_slot = ring_wr;
+        let acquired_qpc_raw = frame.as_ref().map_or(0, |f| f.qpc);
+        let acquired = frame.is_some();
+        if let Some(frame) = frame {
+            if frame.width != width || frame.height != height {
+                unsafe {
+                    logln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, frame.width, frame.height);
+                    width = frame.width;
+                    height = frame.height;
+                    t_ring = std::array::from_fn(|_| {
+                        make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
+                    });
+                    srv_ring = std::array::from_fn(|idx| {
+                        let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
+                    });
+                    ctx.OMSetRenderTargets(None, None);
+                    ctx.PSSetShaderResources(0, Some(&null_srvs_8));
+                    drop(rtv_back);
+                    let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
+                    let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
+                    let mut new_rtv = None;
+                    device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
+                    rtv_back = new_rtv.unwrap();
+                    vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                    window_shown = false; warmup_frames = 3;
                     capture_gen = capture_gen.wrapping_add(1);
                     stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
                     has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
-                    std::thread::sleep(Duration::from_millis(250));
-                    if let Ok(out) = adapter.EnumOutputs(0) {
-                        if let Ok(desc) = out.GetDesc() {
-                            let nw = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
-                            let nh = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
-                            if nw > 0 && nh > 0 && (nw != width || nh != height) {
-                                width = nw; height = nh;
-                                t_ring = std::array::from_fn(|_| {
-                                    make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                                });
-                                srv_ring = std::array::from_fn(|idx| {
-                                    let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                                });
-                                ctx.OMSetRenderTargets(None, None);
-                                ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                                drop(rtv_back);
-                                let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                                let mut new_rtv = None;
-                                device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                                rtv_back = new_rtv.unwrap();
-                                vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
-                            }
-                        }
-                        if let Ok(o1) = out.cast::<IDXGIOutput1>() {
-                            if let Ok(new_dup) = o1.DuplicateOutput(&device) {
-                                dup = Some(new_dup); warmup_frames = 3;
-                                logln!("[DX11] Desktop Duplication recovered at {}x{}!", width, height);
-                            }
-                        }
-                    }
                 }
-                false
             }
-        };
+            ring_wr = (ring_wr + 1) & (RING_N - 1);
+            frame.copy_to(&ctx, &t_ring[acquired_slot]);
+        }
 
         if acquired {
             let now = Instant::now();
