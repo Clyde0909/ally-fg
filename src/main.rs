@@ -2,6 +2,7 @@
 
 mod capture;
 mod window_target;
+mod window_mode;
 mod ort_npu;
 
 use ort_npu::{NpuFlowEngine, DUALPYR_MODEL_FILES, ENC_H, ENC_W, OUT_H, OUT_HW, OUT_PACK_LEN, OUT_W};
@@ -61,6 +62,7 @@ const IDM_TRAY_QUIT: usize = 103;
 const IDM_TRAY_BOOT: usize = 104;
 const IDM_TRAY_GITHUB: usize = 105;
 
+static WINDOW_MODE: AtomicBool = AtomicBool::new(false);
 static AUTOSTART_STATE: AtomicBool = AtomicBool::new(false);
 static PENDING_ACTION: AtomicU32 = AtomicU32::new(0);
 
@@ -129,6 +131,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_TOGGLE, w!("Toggle FG (Alt+PgUp / View+R3)"));
                     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_MENU, w!("Open Menu (Alt+PgDn / View+Menu)"));
+                    if WINDOW_MODE.load(Ordering::Relaxed) {
+                        let _ = AppendMenuW(hmenu, MF_STRING, 106, w!("Select foreground window in 3s (Ctrl+Alt+W)"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, 107, w!("Clear window selection"));
+                    }
                     let boot_flags = MF_STRING | if AUTOSTART_STATE.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
                     let _ = AppendMenuW(hmenu, boot_flags, IDM_TRAY_BOOT, w!("Start at Windows Boot"));
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
@@ -151,6 +157,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 1..=6 => id,
                 11 => 1,
                 16 => 6,
+                17 => 9,
                 _ => 0,
             };
             if action != 0 {
@@ -160,6 +167,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_COMMAND => {
             match (wparam.0 & 0xFFFF) as usize {
+                106 => PENDING_ACTION.store(10, Ordering::Relaxed),
+                107 => PENDING_ACTION.store(11, Ordering::Relaxed),
                 IDM_TRAY_TOGGLE => PENDING_ACTION.store(1, Ordering::Relaxed),
                 IDM_TRAY_MENU => PENDING_ACTION.store(6, Ordering::Relaxed),
                 IDM_TRAY_BOOT => PENDING_ACTION.store(7, Ordering::Relaxed),
@@ -332,7 +341,7 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> Vec<u8> {
     }
 }
 
-fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
+fn create_overlay_hwnd(w: i32, h: i32, hidden: bool) -> HWND {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap();
         let cls = w!("Ally_FG_DX11_CLS");
@@ -349,13 +358,13 @@ fn create_overlay_hwnd(w: i32, h: i32) -> HWND {
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             cls,
             PCWSTR(title.as_ptr()),
-            WS_POPUP | WS_VISIBLE,
+            if hidden { WS_POPUP } else { WS_POPUP | WS_VISIBLE },
             0, 0, w, h,
             None, None, hinst, None,
         ).expect("CreateWindowExW failed");
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if !hidden { let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
         hwnd
     }
 }
@@ -626,6 +635,11 @@ fn run_verify_dualpyr(in_path: &str, out_path: &str, log_path: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let window_mode = match window_mode::parse(&args) {
+        Ok(mode) => mode,
+        Err(e) => { show_msg_box("Ally FrameGen", e, true); return; }
+    };
+    WINDOW_MODE.store(window_mode, Ordering::Relaxed);
     let mut duration_s: f64 = 0.0;
     let mut show_fps: i32 = 1;
     let mut mode_idx: i32 = 0; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
@@ -656,6 +670,7 @@ fn main() {
             "--mult" if i + 1 < args.len() => {
                 let m = args[i + 1].parse::<i32>().unwrap_or(2);
                 mode_idx = if m == 3 { 1 } else { 0 };
+                if window_mode { mode_override = Some(mode_idx); }
                 i += 1;
             }
             "--pipeline" if i + 1 < args.len() => {
@@ -720,6 +735,15 @@ fn main() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         timeBeginPeriod(1);
     }
+
+    let _apartment = if window_mode {
+        match capture::wgc::Apartment::init() {
+            Ok(guard) => Some(guard),
+            Err(e) => { show_msg_box("Windows Graphics Capture", &e.to_string(), true); return; }
+        }
+    } else { None };
+    let mut selection = window_mode::Selection::default();
+    let global_cfg = ProfileCfg { mode_idx, show_graph, show_fps };
 
     // 1. Pre-flight check for ORT DLL + all 3 DualPyr v4-Fast EPContext models + WinML AMD NPU EP
     let base_dir = app_dir();
@@ -831,7 +855,7 @@ fn main() {
         let fl = [D3D_FEATURE_LEVEL_11_0];
         D3D11CreateDevice(
             None, D3D_DRIVER_TYPE_HARDWARE, None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+            if window_mode { D3D11_CREATE_DEVICE_BGRA_SUPPORT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED },
             Some(&fl), D3D11_SDK_VERSION,
             Some(&mut dev), None, Some(&mut ctx),
         ).expect("D3D11CreateDevice failed");
@@ -842,14 +866,17 @@ fn main() {
         if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
             let _ = dxgi_dev1.SetMaximumFrameLatency(1);
         }
-        let desktop = capture::Desktop::open(&dev).expect("DuplicateOutput failed");
-        let (w, h) = desktop.size;
-        (dev, ctx, Some(desktop), w, h)
+        if window_mode {
+            (dev, ctx, None, 16, 16)
+        } else {
+            let desktop = capture::Desktop::open(&dev).expect("DuplicateOutput failed");
+            let (w, h) = desktop.size;
+            logln!("[DX11] Desktop Duplication ready: {w}x{h}");
+            (dev, ctx, Some(desktop), w, h)
+        }
     };
-    logln!("[DX11] Desktop Duplication ready: {width}x{height}");
 
-    // 3. Create Borderless Topmost Flip-Model SwapChain (VRR/ALLOW_TEARING)
-    let hwnd = create_overlay_hwnd(width as i32, height as i32);
+    let hwnd = create_overlay_hwnd(width as i32, height as i32, window_mode);
     add_tray_icon(hwnd);
     let (swap_chain, mut rtv_back, sc_flags, present_flags) = unsafe {
         let dxgi_dev: IDXGIDevice = device.cast().unwrap();
@@ -1087,7 +1114,7 @@ fn main() {
     let mut bgra_pool = vec![0u8; ENC_W * ENC_H * 4];
     let mut pack_pool = vec![0u16; OUT_PACK_LEN];
     let mut active: bool = !start_hidden;
-    let mut window_shown: bool = !start_hidden;
+    let mut window_shown: bool = !start_hidden && !window_mode;
     if start_hidden {
         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
     }
@@ -1151,7 +1178,7 @@ fn main() {
 
     let hk_ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let hk_alt = MOD_ALT | MOD_NOREPEAT;
-    let hotkeys = [
+    let mut hotkeys = vec![
         (1, hk_ctrl_alt, b'S' as u32),
         (2, hk_ctrl_alt, b'2' as u32),
         (3, hk_ctrl_alt, b'3' as u32),
@@ -1161,12 +1188,23 @@ fn main() {
         (11, hk_alt, 0x21),
         (16, hk_alt, 0x22),
     ];
+    if window_mode {
+        hotkeys.push((17, hk_ctrl_alt, b'W' as u32));
+        window_mode::tip(hwnd, "Select a window with Ctrl+Alt+W");
+        logln!("[WGC] Waiting for Ctrl+Alt+W");
+    }
     let mut hk_ok = 0usize;
     let mut hk_err = 0u32;
     unsafe {
         for &(id, mods, vk) in &hotkeys {
             if RegisterHotKey(hwnd, id, mods, vk).is_ok() { hk_ok += 1; }
-            else if hk_err == 0 { hk_err = GetLastError().0; }
+            else {
+                if hk_err == 0 { hk_err = GetLastError().0; }
+                if id == 17 {
+                    logln!("[WGC] Ctrl+Alt+W unavailable");
+                    show_msg_box("Ally FrameGen", "Ctrl+Alt+W unavailable. Use Select foreground window in the tray menu.", false);
+                }
+            }
         }
     }
     logln!(
@@ -1180,12 +1218,35 @@ fn main() {
     let mut npu_err_streak: u32 = 0;
     let mut should_quit = false;
 
+    macro_rules! reset_window_frames {
+        () => {{
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            window_shown = false;
+            warmup_frames = if active { 3 } else { 1 };
+            capture_gen = capture_gen.wrapping_add(1);
+            ring_gen.fill(0);
+            stage_pending.fill(false);
+            flow_slots.fill(FlowSlot::default());
+            has_uploaded_flow = false;
+            has_prev_p = false;
+            active_id_b = 0;
+            idle_motion_score = 0;
+            is_idle_static = false;
+            static_since = None;
+            watchdog_hidden = false;
+            next_adaptive_tick = Instant::now();
+            ema_dt_s = 1.0 / 45.0;
+            fps_win_t = Instant::now();
+            fps_win_real = 0;
+            fps_win_out = 0;
+        }};
+    }
     loop {
         if should_quit || (duration_s > 0.0 && t_start.elapsed().as_secs_f64() >= duration_s) {
             break;
         }
 
-        if last_profile_poll.elapsed() >= Duration::from_secs(1) {
+        if !window_mode && last_profile_poll.elapsed() >= Duration::from_secs(1) {
             last_profile_poll = Instant::now();
             if let Some(exe) = game_exe(unsafe { GetForegroundWindow() }) {
                 if current_game_exe.as_deref() != Some(exe.as_str()) {
@@ -1354,6 +1415,59 @@ fn main() {
             _ => {}
         }
         if should_quit { break; }
+        if window_mode {
+            if act == 10 {
+                selection.delayed = Some(Instant::now() + Duration::from_secs(3));
+                window_mode::tip(hwnd, "Switch to your game within 3 seconds");
+            }
+            let expired = selection.target.as_ref().is_some_and(|t| !t.alive());
+            let due = selection.delayed.is_some_and(|at| Instant::now() >= at);
+            if act == 9 || act == 11 || due || expired {
+                reset_window_frames!();
+                menu_open = false;
+                current_game_exe = None;
+                match selection.change(act == 11 || (expired && !due && act != 9)) {
+                    Err(e) => {
+                        logln!("[WGC] Selection rejected: {e}");
+                        window_mode::tip(hwnd, "Cannot capture this window. Select another with Ctrl+Alt+W");
+                    }
+                    Ok(()) => {
+                        current_game_exe = selection.target.as_ref().map(|t| t.exe.clone());
+                        let profile = current_game_exe.as_ref().and_then(|exe| profiles.get(exe)).copied();
+                        let cfg = window_mode::settings(global_cfg, profile, mode_override);
+                        (mode_idx, show_graph, show_fps) = (cfg.mode_idx, cfg.show_graph, cfg.show_fps);
+                        logln!("[WGC] Selected={:?}, mode={mode_idx}", current_game_exe);
+                        window_mode::tip(hwnd, if current_game_exe.is_some() { "Window selected" } else { "Select a window with Ctrl+Alt+W" });
+                    }
+                }
+            }
+            let visible = selection.visible(hwnd, active || menu_open);
+            if visible != selection.bounds {
+                let resized = visible.map(|r| r.size()) != selection.bounds.map(|r| r.size());
+                if resized {
+                    reset_window_frames!();
+                    if let Some(old) = selection.capture.take() {
+                        logln!("[WGC] Session stopped, discarded={}", old.discarded);
+                    }
+                }
+                selection.bounds = visible;
+                if let Some(r) = visible {
+                    if resized {
+                        logln!("[WGC] Starting at {r:?}");
+                        window_mode::tip(hwnd, "Capturing selected window");
+                    }
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.x, r.y, r.width as i32, r.height as i32, SWP_NOACTIVATE);
+                    }
+                } else {
+                    window_mode::tip(hwnd, "Paused - focus the game and enable FG");
+                }
+            }
+            if visible.is_none() {
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+        }
         if !active && !menu_open {
             desktop = None;
             std::thread::sleep(Duration::from_millis(16));
@@ -1369,16 +1483,31 @@ fn main() {
             fps_win_out = 0;
         }
 
-        if desktop.is_none() {
+        let (overlay_x, overlay_y) = selection.bounds.map_or((0,0), |r| (r.x,r.y));
+        if !window_mode && desktop.is_none() {
             desktop = capture::Desktop::open(&device).ok();
             if desktop.is_none() {
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
         }
-        let frame = match desktop.as_ref().unwrap().next_frame() {
+        let result = if window_mode {
+            selection.frame(&device, qpc_freq)
+        } else {
+            desktop.as_ref().unwrap().next_frame()
+        };
+        let frame = match result {
             Ok(frame) => frame,
             Err(err) => {
+                if window_mode {
+                    logln!("[WGC] Capture failed: {err}. Retrying in 2s");
+                    selection.retry = Some(Instant::now() + Duration::from_secs(2));
+                    window_mode::tip(hwnd, "Capture failed. Retrying. Ctrl+Alt+W to clear");
+                    reset_window_frames!();
+                    selection.capture = None;
+                    selection.bounds = None;
+                    continue;
+                }
                 logln!("[DX11] Capture lost: {err}, retrying");
                 unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                 desktop = None;
@@ -1418,7 +1547,7 @@ fn main() {
                     device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
                     rtv_back = new_rtv.unwrap();
                     vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, overlay_x, overlay_y, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
                     window_shown = false; warmup_frames = 3;
                     capture_gen = capture_gen.wrapping_add(1);
                     stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
@@ -1507,6 +1636,10 @@ fn main() {
                 std::mem::swap(&mut bgra_pool, &mut res.bgra_recycled);
                 let recycle_pack = res.out_pack;
 
+                if window_mode && res.gen != capture_gen {
+                    pack_pool = recycle_pack;
+                    continue;
+                }
                 if let Some(err) = res.error {
                     npu_err_streak += 1;
                     logln!("[Ally FrameGen] Inference error ({npu_err_streak}/5): {err}");
@@ -1921,10 +2054,15 @@ fn main() {
                         }
                     }
 
+                    if window_mode && !selection.can_present(hwnd) {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        window_shown = false;
+                        continue;
+                    }
                     let _ = swap_chain.Present(0, present_flags);
                     if !window_shown && !watchdog_hidden && (active || menu_open) {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, overlay_x, overlay_y, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         window_shown = true;
                     }
                 }
@@ -1976,6 +2114,7 @@ fn main() {
         }
     }
 
+    drop(selection);
     drop(tx_in);
     let _ = npu_thread.join();
 

@@ -8,7 +8,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{E_INVALIDARG, E_POINTER},
+        Foundation::E_INVALIDARG,
         Graphics::{Direct3D11::*, Dxgi::IDXGIDevice},
         System::WinRT::{Direct3D11::*, *},
     },
@@ -86,8 +86,8 @@ impl Window {
                         self.discarded += 1;
                     }
                 }
-                // windows-rs 0.58 represents a successful null interface as E_POINTER.
-                Err(e) if e.code() == E_POINTER => break,
+                // windows-rs 0.58 represents a successful null interface as Error::empty().
+                Err(e) if e.code().is_ok() => break,
                 Err(e) => return Err(e),
             }
         }
