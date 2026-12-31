@@ -32,6 +32,10 @@ pub fn parse(args: &[String]) -> std::result::Result<bool, &'static str> {
     Ok(window)
 }
 
+pub fn needs_restart(before: Option<Bounds>, after: Option<Bounds>) -> bool {
+    before.map(Bounds::size) != after.map(Bounds::size)
+}
+
 pub fn settings(
     defaults: ProfileCfg,
     profile: Option<ProfileCfg>,
@@ -155,6 +159,20 @@ pub fn adapter_for(hwnd: HWND) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAd
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn movement_preserves_session_but_pause_and_resize_invalidate_it() {
+        let a = Bounds {
+            x: -992,
+            y: 131,
+            width: 640,
+            height: 360,
+        };
+        assert!(!needs_restart(Some(a), Some(Bounds { x: -320, ..a })));
+        assert!(!needs_restart(Some(a), Some(Bounds { x: 220, ..a })));
+        assert!(needs_restart(Some(a), Some(Bounds { width: 720, ..a })));
+        assert!(needs_restart(Some(a), None));
+        assert!(needs_restart(None, Some(a)));
+    }
     #[test]
     fn default_is_desktop_and_invalid_capture_never_falls_back() {
         assert_eq!(parse(&[]), Ok(false));

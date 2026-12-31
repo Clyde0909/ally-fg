@@ -416,7 +416,8 @@ fn set_autostart(enable: bool) -> bool {
     let _ = std::fs::remove_file(app_dir().join("run_autostart.vbs"));
     if enable {
         let exe = std::env::current_exe().unwrap_or_else(|_| app_dir().join("ally_fg.exe"));
-        let tr = format!("\"{}\" --start-hidden", exe.to_string_lossy());
+        let capture = if WINDOW_MODE.load(Ordering::Relaxed) { " --capture window" } else { "" };
+        let tr = format!("\"{}\" --start-hidden{capture}", exe.to_string_lossy());
         let _ = std::process::Command::new("schtasks.exe")
             .args(["/Create", "/TN", AUTOSTART_TASK, "/TR", &tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -1482,7 +1483,7 @@ fn render(
                         flow_slots = [FlowSlot::default(); 2];
                         has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
                         unsafe {
-                            if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
+                            if window_mode || !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
                             desktop = None;
                         }
                         logln!("[Ally FrameGen] Toggled active=true (clean direct)");
@@ -1558,7 +1559,7 @@ fn render(
             }
             let visible = selection.visible(hwnd, active || menu_open);
             if visible != selection.bounds {
-                let resized = visible.map(|r| r.size()) != selection.bounds.map(|r| r.size());
+                let resized = window_mode::needs_restart(selection.bounds, visible);
                 if resized {
                     reset_window_frames!();
                     if let Some(old) = selection.capture.take() {
@@ -1572,7 +1573,7 @@ fn render(
                         window_mode::tip(hwnd, "Capturing selected window");
                     }
                     unsafe {
-                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.x, r.y, r.width as i32, r.height as i32, SWP_NOACTIVATE);
+                        SetWindowPos(hwnd, HWND_TOPMOST, r.x, r.y, r.width as i32, r.height as i32, SWP_NOACTIVATE)?;
                     }
                 } else {
                     window_mode::tip(hwnd, "Paused - focus the game and enable FG");
@@ -1639,6 +1640,15 @@ fn render(
                 continue;
             }
         };
+        // Do not paint an old frame over a changed non-client area.
+        if selection.capture.as_ref().is_some_and(|capture| capture.invalid_geometry) {
+            if window_shown {
+                reset_window_frames!();
+                logln!("[WGC] Waiting for matching client bounds");
+            }
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
         let acquired_slot = ring_wr;
         let acquired_qpc_raw = frame.as_ref().map_or(0, |f| f.qpc);
         let acquired = frame.is_some();

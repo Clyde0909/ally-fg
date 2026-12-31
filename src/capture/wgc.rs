@@ -47,6 +47,7 @@ pub struct Window {
     size: SizeInt32,
     last: i64,
     pub discarded: u64,
+    pub invalid_geometry: bool,
 }
 impl Window {
     pub fn open(device: &ID3D11Device, target: &Target) -> Result<Self> {
@@ -63,6 +64,7 @@ impl Window {
             size,
             last: 0,
             discarded: 0,
+            invalid_geometry: false,
         };
         source.session.SetIsCursorCaptureEnabled(false)?;
         source.session.StartCapture()?;
@@ -94,6 +96,7 @@ impl Window {
         let Some(frame) = latest else { return Ok(None) };
         let size = frame.ContentSize()?;
         if size.Width <= 0 || size.Height <= 0 || size != self.size {
+            self.invalid_geometry = true;
             frame.Close()?;
             self.discarded += 1;
             if size.Width > 0 && size.Height > 0 {
@@ -109,6 +112,7 @@ impl Window {
             return Ok(None);
         }
         self.last = ts;
+        self.invalid_geometry = true;
         let Some((left, top)) =
             client.offset((size.Width as u32, size.Height as u32), target.edges())
         else {
@@ -116,6 +120,7 @@ impl Window {
             self.discarded += 1;
             return Ok(None);
         };
+        self.invalid_geometry = false;
         let texture: ID3D11Texture2D = unsafe {
             frame
                 .Surface()?
