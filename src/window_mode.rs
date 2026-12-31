@@ -127,6 +127,31 @@ impl Selection {
     }
 }
 
+// Prefer the output covering the largest part of the window only when
+// rebuilding a failed renderer. Moving a window never selects a new source.
+pub fn adapter_for(hwnd: HWND) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
+    use windows::Win32::Graphics::{
+        Dxgi::*,
+        Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for a in 0.. {
+            let adapter = factory.EnumAdapters(a).ok()?;
+            for i in 0.. {
+                let Ok(output) = adapter.EnumOutputs(i) else {
+                    break;
+                };
+                if output.GetDesc().is_ok_and(|d| d.Monitor == monitor) {
+                    return Some(adapter);
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

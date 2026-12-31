@@ -644,7 +644,7 @@ fn main() {
     let mut show_fps: i32 = 1;
     let mut mode_idx: i32 = 0; // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
     let mut show_graph: bool = true;
-    let mut autostart_on: bool = is_autostart_enabled();
+    let autostart_on: bool = is_autostart_enabled();
     AUTOSTART_STATE.store(autostart_on, Ordering::Relaxed);
     let mut start_hidden: bool = false;
     let mut stats_out = String::new();
@@ -848,17 +848,118 @@ fn main() {
         }
     }
 
+    let options = RenderOptions {
+        window_mode, global_cfg, mode_override, duration_s, ready_file, stats_out,
+        dump_prefix, pipeline_mode, use_two_slots,
+    };
+    let worker = Worker { tx_in, rx_out, npu_event };
+    let mut state = RenderState { cfg: global_cfg, active: !start_hidden, generation: 1, pending: false };
+    for attempt in 0..=2 {
+        let preferred = if attempt == 1 {
+            selection.target.as_ref().and_then(|t| window_mode::adapter_for(t.hwnd))
+        } else { None };
+        match render(&options, &mut state, &mut selection, &worker, preferred, &mut log_file) {
+            Ok(()) => break,
+            Err(e) => {
+                logln!("[DX11] Renderer stopped: {e} (attempt {})", attempt+1);
+                selection.capture = None;
+                selection.bounds = None;
+                if !window_mode || attempt == 2 {
+                    show_msg_box("Ally FrameGen", &format!("Graphics device unavailable. Restart Ally FrameGen after checking your displays.\n{e}"), true);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+    drop(selection);
+    drop(worker);
+    let _ = npu_thread.join();
+    unsafe {
+        if let Some(ev) = npu_event { let _ = CloseHandle(ev); }
+        timeEndPeriod(1);
+    }
+}
+
+struct RenderOptions {
+    window_mode: bool,
+    global_cfg: ProfileCfg,
+    mode_override: Option<i32>,
+    duration_s: f64,
+    ready_file: String,
+    stats_out: String,
+    dump_prefix: String,
+    pipeline_mode: u8,
+    use_two_slots: bool,
+}
+
+struct RenderState {
+    cfg: ProfileCfg,
+    active: bool,
+    generation: u64,
+    pending: bool,
+}
+
+struct Worker {
+    tx_in: mpsc::SyncSender<(u64, u64, Vec<u8>, Vec<u16>)>,
+    rx_out: mpsc::Receiver<NpuResult>,
+    npu_event: Option<HANDLE>,
+}
+
+struct Overlay {
+    hwnd: HWND,
+    timer: Option<HANDLE>,
+    registered: Vec<i32>,
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        unsafe {
+            for &id in &self.registered { let _ = UnregisterHotKey(self.hwnd, id); }
+            if let Some(h) = self.timer { let _ = CloseHandle(h); }
+            remove_tray_icon(self.hwnd);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn render(
+    options: &RenderOptions,
+    state: &mut RenderState,
+    selection: &mut window_mode::Selection,
+    worker: &Worker,
+    preferred: Option<IDXGIAdapter>,
+    log_file: &mut Option<std::fs::File>,
+) -> windows::core::Result<()> {
+    let RenderOptions { window_mode, global_cfg, mode_override, duration_s, ref ready_file,
+        ref stats_out, ref dump_prefix, pipeline_mode, use_two_slots } = *options;
+    let Worker { ref tx_in, ref rx_out, npu_event } = *worker;
+    let ProfileCfg { mut mode_idx, mut show_graph, mut show_fps } = state.cfg;
+    let start_hidden = !state.active;
+    let mut autostart_on = AUTOSTART_STATE.load(Ordering::Relaxed);
+    macro_rules! logln {
+        ($($arg:tt)*) => {{
+            let line = format!($($arg)*);
+            eprintln!("{line}");
+            if let Some(f) = log_file.as_mut() {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }};
+    }
     // 2. Create D3D11 Device + DXGI Desktop Duplication
     let (device, ctx, mut desktop, mut width, mut height) = unsafe {
         let mut dev = None;
         let mut ctx = None;
         let fl = [D3D_FEATURE_LEVEL_11_0];
         D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, None,
+            preferred.as_ref(),
+            if preferred.is_some() { windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN }
+            else { D3D_DRIVER_TYPE_HARDWARE }, None,
             if window_mode { D3D11_CREATE_DEVICE_BGRA_SUPPORT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED },
             Some(&fl), D3D11_SDK_VERSION,
             Some(&mut dev), None, Some(&mut ctx),
-        ).expect("D3D11CreateDevice failed");
+        )?;
         let dev = dev.unwrap();
         let ctx = ctx.unwrap();
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
@@ -869,7 +970,7 @@ fn main() {
         if window_mode {
             (dev, ctx, None, 16, 16)
         } else {
-            let desktop = capture::Desktop::open(&dev).expect("DuplicateOutput failed");
+            let desktop = capture::Desktop::open(&dev)?;
             let (w, h) = desktop.size;
             logln!("[DX11] Desktop Duplication ready: {w}x{h}");
             (dev, ctx, Some(desktop), w, h)
@@ -877,6 +978,7 @@ fn main() {
     };
 
     let hwnd = create_overlay_hwnd(width as i32, height as i32, window_mode);
+    let mut overlay = Overlay { hwnd, timer: None, registered: Vec::new() };
     add_tray_icon(hwnd);
     let (swap_chain, mut rtv_back, sc_flags, present_flags) = unsafe {
         let dxgi_dev: IDXGIDevice = device.cast().unwrap();
@@ -907,34 +1009,34 @@ fn main() {
             Flags: sc_flags,
             ..Default::default()
         };
-        let sc = factory.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None).expect("CreateSwapChainForHwnd failed");
-        let bb: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
+        let sc = factory.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)?;
+        let bb: ID3D11Texture2D = sc.GetBuffer(0)?;
         let mut rtv = None;
-        device.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
+        device.CreateRenderTargetView(&bb, None, Some(&mut rtv))?;
         logln!("[DX11] SwapChain ready (BufferCount=3, VRR/ALLOW_TEARING={allow_tearing})");
         (sc, rtv.unwrap(), sc_flags, p_flags)
     };
 
     // 4. Compile ONLY 5 ultra-lean DualPyr D3D11 Shaders!
     let t_sh = Instant::now();
-    let mk_ps = |entry: PCSTR| -> ID3D11PixelShader {
+    let mk_ps = |entry: PCSTR| -> windows::core::Result<ID3D11PixelShader> {
         let b = compile_shader(entry, s!("ps_5_0"));
         unsafe {
             let mut ps = None;
-            device.CreatePixelShader(&b, None, Some(&mut ps)).unwrap();
-            ps.unwrap()
+            device.CreatePixelShader(&b, None, Some(&mut ps))?;
+            Ok(ps.unwrap())
         }
     };
     let vs = unsafe {
         let b = compile_shader(s!("vs_main"), s!("vs_5_0"));
         let mut s_out = None;
-        device.CreateVertexShader(&b, None, Some(&mut s_out)).unwrap();
+        device.CreateVertexShader(&b, None, Some(&mut s_out))?;
         s_out.unwrap()
     };
-    let ps_down         = mk_ps(s!("ps_downscale"));
-    let ps_copy         = mk_ps(s!("ps_copy"));
-    let ps_extrap       = mk_ps(s!("ps_extrap"));
-    let ps_dualpyr_4tap = mk_ps(s!("ps_dualpyr_4tap"));
+    let ps_down         = mk_ps(s!("ps_downscale"))?;
+    let ps_copy         = mk_ps(s!("ps_copy"))?;
+    let ps_extrap       = mk_ps(s!("ps_extrap"))?;
+    let ps_dualpyr_4tap = mk_ps(s!("ps_dualpyr_4tap"))?;
     logln!("[DX11] Compiled all 5 DualPyr HLSL shaders in {:.0}ms!", t_sh.elapsed().as_secs_f64() * 1000.0);
 
     let (sampler, cb) = unsafe {
@@ -946,7 +1048,7 @@ fn main() {
             ..Default::default()
         };
         let mut samp = None;
-        device.CreateSamplerState(&s_desc, Some(&mut samp)).unwrap();
+        device.CreateSamplerState(&s_desc, Some(&mut samp))?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<ParamsCB>() as u32,
@@ -956,11 +1058,11 @@ fn main() {
             ..Default::default()
         };
         let mut cb = None;
-        device.CreateBuffer(&cb_desc, None, Some(&mut cb)).unwrap();
+        device.CreateBuffer(&cb_desc, None, Some(&mut cb))?;
         (samp.unwrap(), cb.unwrap())
     };
 
-    let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, bind: u32, usage: D3D11_USAGE, cpu: u32| -> ID3D11Texture2D {
+    let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, bind: u32, usage: D3D11_USAGE, cpu: u32| -> windows::core::Result<ID3D11Texture2D> {
         unsafe {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: fmt,
@@ -968,50 +1070,57 @@ fn main() {
                 Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: 0,
             };
             let mut t = None;
-            device.CreateTexture2D(&td, None, Some(&mut t)).unwrap();
-            t.unwrap()
+            device.CreateTexture2D(&td, None, Some(&mut t))?;
+            Ok(t.unwrap())
         }
     };
 
+    fn resources<T, const N: usize>(
+        make: impl FnMut(usize) -> windows::core::Result<T>,
+    ) -> windows::core::Result<[T; N]> {
+        let items = (0..N).map(make).collect::<windows::core::Result<Vec<_>>>()?;
+        Ok(items.try_into().unwrap_or_else(|_| unreachable!()))
+    }
+
     const RING_N: usize = 16;
-    let mut t_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
+    let mut t_ring: [ID3D11Texture2D; RING_N] = resources(|_| {
         make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-    });
-    let mut srv_ring: [ID3D11ShaderResourceView; RING_N] = std::array::from_fn(|idx| unsafe {
+    })?;
+    let mut srv_ring: [ID3D11ShaderResourceView; RING_N] = resources(|idx| unsafe {
         let mut s = None;
-        device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
-        s.unwrap()
-    });
+        device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s))?;
+        Ok(s.unwrap())
+    })?;
     let down_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-    let d_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
+    let d_ring: [ID3D11Texture2D; RING_N] = resources(|_| {
         make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0)
-    });
-    let rtv_d_ring: [ID3D11RenderTargetView; RING_N] = std::array::from_fn(|idx| unsafe {
-        let mut r = None; device.CreateRenderTargetView(&d_ring[idx], None, Some(&mut r)).unwrap(); r.unwrap()
-    });
-    let srv_d_ring: [ID3D11ShaderResourceView; RING_N] = std::array::from_fn(|idx| unsafe {
-        let mut s = None; device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-    });
-    let stage_tex: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+    })?;
+    let rtv_d_ring: [ID3D11RenderTargetView; RING_N] = resources(|idx| unsafe {
+        let mut r = None; device.CreateRenderTargetView(&d_ring[idx], None, Some(&mut r))?; Ok(r.unwrap())
+    })?;
+    let srv_d_ring: [ID3D11ShaderResourceView; RING_N] = resources(|idx| unsafe {
+        let mut s = None; device.CreateShaderResourceView(&d_ring[idx], None, Some(&mut s))?; Ok(s.unwrap())
+    })?;
+    let stage_tex: [ID3D11Texture2D; 2] = resources(|_| {
         make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)
-    });
+    })?;
 
     // 2-slot dynamic 192x128 RGBA16F GPU textures for DualPyr (2x less VRAM & PCIe/LPDDR5X bandwidth!)
-    let mk_dyn_pair = || -> ([ID3D11Texture2D; 2], [ID3D11ShaderResourceView; 2]) {
-        let ts: [ID3D11Texture2D; 2] = std::array::from_fn(|_| {
+    let mk_dyn_pair = || -> windows::core::Result<([ID3D11Texture2D; 2], [ID3D11ShaderResourceView; 2])> {
+        let ts: [ID3D11Texture2D; 2] = resources(|_| {
             make_tex(
                 OUT_W as u32, OUT_H as u32, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE.0 as u32,
             )
-        });
-        let srvs: [ID3D11ShaderResourceView; 2] = std::array::from_fn(|idx| unsafe {
-            let mut s = None; device.CreateShaderResourceView(&ts[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-        });
-        (ts, srvs)
+        })?;
+        let srvs: [ID3D11ShaderResourceView; 2] = resources(|idx| unsafe {
+            let mut s = None; device.CreateShaderResourceView(&ts[idx], None, Some(&mut s))?; Ok(s.unwrap())
+        })?;
+        Ok((ts, srvs))
     };
-    let (tex_fl_a, srv_fl_a) = mk_dyn_pair();
-    let (tex_fl_b, srv_fl_b) = mk_dyn_pair();
-    let (tex_c_lg, srv_c_lg) = mk_dyn_pair();
+    let (tex_fl_a, srv_fl_a) = mk_dyn_pair()?;
+    let (tex_fl_b, srv_fl_b) = mk_dyn_pair()?;
+    let (tex_c_lg, srv_c_lg) = mk_dyn_pair()?;
 
     let mut qpc_freq_i: i64 = 1;
     let mut qpc_origin_i: i64 = 0;
@@ -1053,7 +1162,9 @@ fn main() {
         scene_cut: bool,
     }
 
-    let mut capture_gen: u64 = 1;
+    // Keep pending NPU responses from a failed device in a different epoch.
+    let mut capture_gen = state.generation;
+    state.generation = state.generation.wrapping_add(1 << 32);
     let mut flow_slots: [FlowSlot; 2] = [FlowSlot::default(); 2];
     let mut last_disp_flow_slot: usize = 0;
     let mut fallback_slot: usize = 0;
@@ -1108,7 +1219,7 @@ fn main() {
     let mut npu_ms_sum: f64 = 0.0;
     let mut gpu_ms_sum: f64 = 0.0;
     let mut npu_runs: u64 = 0;
-    let mut in_flight: bool = false;
+    let mut in_flight = state.pending;
     let mut in_flight_since: Instant = t_start;
     let mut watchdog_hidden: bool = false;
     let mut bgra_pool = vec![0u8; ENC_W * ENC_H * 4];
@@ -1129,7 +1240,7 @@ fn main() {
     let mut warmup_frames: u32 = 0;
     let mut rumble_until: Option<Instant> = None;
     let mut profiles = load_profiles();
-    let mut current_game_exe: Option<String> = None;
+    let mut current_game_exe = selection.target.as_ref().map(|t| t.exe.clone());
     let mut last_profile_poll = t_start - Duration::from_secs(2);
 
     let persist_settings = |profiles: &mut BTreeMap<String, ProfileCfg>,
@@ -1156,6 +1267,7 @@ fn main() {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x001F0003).ok()
     };
 
+    overlay.timer = hi_timer;
     let sleep_hr = |dur: Duration, wake_on_npu: bool| {
         if let Some(h) = hi_timer {
             let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
@@ -1197,7 +1309,7 @@ fn main() {
     let mut hk_err = 0u32;
     unsafe {
         for &(id, mods, vk) in &hotkeys {
-            if RegisterHotKey(hwnd, id, mods, vk).is_ok() { hk_ok += 1; }
+            if RegisterHotKey(hwnd, id, mods, vk).is_ok() { overlay.registered.push(id); hk_ok += 1; }
             else {
                 if hk_err == 0 { hk_err = GetLastError().0; }
                 if id == 17 {
@@ -1415,6 +1527,9 @@ fn main() {
             _ => {}
         }
         if should_quit { break; }
+        state.cfg = ProfileCfg { mode_idx, show_graph, show_fps };
+        state.active = active;
+
         if window_mode {
             if act == 10 {
                 selection.delayed = Some(Instant::now() + Duration::from_secs(3));
@@ -1500,6 +1615,7 @@ fn main() {
             Ok(frame) => frame,
             Err(err) => {
                 if window_mode {
+                    unsafe { device.GetDeviceRemovedReason()?; }
                     logln!("[WGC] Capture failed: {err}. Retrying in 2s");
                     selection.retry = Some(Instant::now() + Duration::from_secs(2));
                     window_mode::tip(hwnd, "Capture failed. Retrying. Ctrl+Alt+W to clear");
@@ -1532,19 +1648,19 @@ fn main() {
                     logln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, frame.width, frame.height);
                     width = frame.width;
                     height = frame.height;
-                    t_ring = std::array::from_fn(|_| {
+                    t_ring = resources(|_| {
                         make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                    });
-                    srv_ring = std::array::from_fn(|idx| {
-                        let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                    });
+                    })?;
+                    srv_ring = resources(|idx| {
+                        let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s))?; Ok(s.unwrap())
+                    })?;
                     ctx.OMSetRenderTargets(None, None);
                     ctx.PSSetShaderResources(0, Some(&null_srvs_8));
                     drop(rtv_back);
-                    let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                    let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
+                    swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32))?;
+                    let bb: ID3D11Texture2D = swap_chain.GetBuffer(0)?;
                     let mut new_rtv = None;
-                    device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
+                    device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv))?;
                     rtv_back = new_rtv.unwrap();
                     vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
                     let _ = SetWindowPos(hwnd, HWND_TOPMOST, overlay_x, overlay_y, width as i32, height as i32, SWP_NOACTIVATE | SWP_HIDEWINDOW);
@@ -1631,6 +1747,7 @@ fn main() {
         if active && in_flight && (pipeline_mode >= 1 || acquired) {
             if let Ok(mut res) = rx_out.try_recv() {
                 in_flight = false;
+                state.pending = false;
                 watchdog_hidden = false;
                 let recv_wait_ms = res.done_at.elapsed().as_secs_f64() * 1000.0;
                 std::mem::swap(&mut bgra_pool, &mut res.bgra_recycled);
@@ -1699,7 +1816,7 @@ fn main() {
                             // Upload 3 tiny 192x128 RGBA16F maps (half bandwidth vs RGBA32F, ZERO GPU prep passes!)
                             let upload_rgba16f = |tex: &ID3D11Texture2D, src: &[u16]| unsafe {
                                 let mut mp = D3D11_MAPPED_SUBRESOURCE::default();
-                                ctx.Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mp)).unwrap();
+                                ctx.Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mp))?;
                                 let pitch = mp.RowPitch as usize;
                                 for y in 0..OUT_H {
                                     std::ptr::copy_nonoverlapping(
@@ -1709,10 +1826,11 @@ fn main() {
                                     );
                                 }
                                 ctx.Unmap(tex, 0);
+                                windows::core::Result::Ok(())
                             };
-                            upload_rgba16f(&tex_fl_a[wr_f], &recycle_pack[0..OUT_HW * 4]);
-                            upload_rgba16f(&tex_fl_b[wr_f], &recycle_pack[OUT_HW * 4..2 * OUT_HW * 4]);
-                            upload_rgba16f(&tex_c_lg[wr_f], &recycle_pack[2 * OUT_HW * 4..3 * OUT_HW * 4]);
+                            upload_rgba16f(&tex_fl_a[wr_f], &recycle_pack[0..OUT_HW * 4])?;
+                            upload_rgba16f(&tex_fl_b[wr_f], &recycle_pack[OUT_HW * 4..2 * OUT_HW * 4])?;
+                            upload_rgba16f(&tex_c_lg[wr_f], &recycle_pack[2 * OUT_HW * 4..3 * OUT_HW * 4])?;
 
                             flow_slots[wr_f] = FlowSlot {
                                 valid: true,
@@ -1755,7 +1873,10 @@ fn main() {
                 let mapped_ok = unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     let hr = ctx.Map(&stage_tex[sr], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped));
-                    if hr.is_ok() {
+                    if let Err(err) = hr {
+                        if err.code() != DXGI_ERROR_WAS_STILL_DRAWING { return Err(err); }
+                        false
+                    } else {
                         let pitch = mapped.RowPitch as usize;
                         let src_ptr = mapped.pData as *const u8;
                         for y in 0..ENC_H {
@@ -1767,8 +1888,6 @@ fn main() {
                         }
                         ctx.Unmap(&stage_tex[sr], 0);
                         true
-                    } else {
-                        false
                     }
                 };
                 if mapped_ok {
@@ -1787,6 +1906,7 @@ fn main() {
                     let send_pack = std::mem::take(&mut pack_pool);
                     if tx_in.send((sent_gen, sent_id, send_bgra, send_pack)).is_ok() {
                         in_flight = true;
+                        state.pending = true;
                         in_flight_since = Instant::now();
                     }
                 }
@@ -1963,7 +2083,7 @@ fn main() {
 
                 unsafe {
                     let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                    ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
+                    ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb))?;
                     *(m_cb.pData as *mut ParamsCB) = ParamsCB {
                         res: [width as f32, height as f32],
                         mode,
@@ -2028,7 +2148,7 @@ fn main() {
                             if interp_frames_seen >= 25 && alpha > 0.25 && alpha < 0.75 {
                                 dumped_frame = true;
                                 let dump_tex = |tex: &ID3D11Texture2D, path: &str| {
-                                    let stg = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
+                                    let Ok(stg) = make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32) else { return };
                                     ctx.CopyResource(&stg, tex);
                                     let mut mp = D3D11_MAPPED_SUBRESOURCE::default();
                                     if ctx.Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut mp)).is_ok() {
@@ -2045,7 +2165,7 @@ fn main() {
                                         let _ = std::fs::write(path, &buf);
                                     }
                                 };
-                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
+                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0)?;
                                 dump_tex(&t_ring[disp_sa], &format!("{dump_prefix}_a.bgra"));
                                 dump_tex(&t_ring[disp_sb], &format!("{dump_prefix}_b.bgra"));
                                 dump_tex(&bb, &format!("{dump_prefix}_mid.bgra"));
@@ -2059,7 +2179,7 @@ fn main() {
                         window_shown = false;
                         continue;
                     }
-                    let _ = swap_chain.Present(0, present_flags);
+                    swap_chain.Present(0, present_flags).ok()?;
                     if !window_shown && !watchdog_hidden && (active || menu_open) {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(hwnd, HWND_TOPMOST, overlay_x, overlay_y, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -2114,9 +2234,7 @@ fn main() {
         }
     }
 
-    drop(selection);
-    drop(tx_in);
-    let _ = npu_thread.join();
+
 
     let total_s = t_start.elapsed().as_secs_f64();
     let avg_npu = if npu_runs > 0 { npu_ms_sum / npu_runs as f64 } else { 0.0 };
@@ -2130,14 +2248,7 @@ fn main() {
         let _ = std::fs::write(&stats_out, &json);
     }
 
-    unsafe {
-        for &(id, _, _) in &hotkeys { let _ = UnregisterHotKey(hwnd, id); }
-        if let Some(h) = hi_timer { let _ = CloseHandle(h); }
-        if let Some(ev) = npu_event { let _ = CloseHandle(ev); }
-        remove_tray_icon(hwnd);
-        let _ = DestroyWindow(hwnd);
-        timeEndPeriod(1);
-    }
+    Ok(())
 }
 
 #[cfg(test)]
