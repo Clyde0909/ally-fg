@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod window_target;
 mod ort_npu;
 
 use ort_npu::{NpuFlowEngine, DUALPYR_MODEL_FILES, ENC_H, ENC_W, OUT_H, OUT_HW, OUT_PACK_LEN, OUT_W};
@@ -472,9 +473,8 @@ fn save_profiles(profiles: &BTreeMap<String, ProfileCfg>) {
     let _ = std::fs::write(profiles_path(), out);
 }
 
-fn get_foreground_game_exe() -> Option<String> {
+fn game_exe(fg: HWND) -> Option<String> {
     unsafe {
-        let fg = GetForegroundWindow();
         if fg.0.is_null() { return None; }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut pid));
@@ -1187,7 +1187,7 @@ fn main() {
 
         if last_profile_poll.elapsed() >= Duration::from_secs(1) {
             last_profile_poll = Instant::now();
-            if let Some(exe) = get_foreground_game_exe() {
+            if let Some(exe) = game_exe(unsafe { GetForegroundWindow() }) {
                 if current_game_exe.as_deref() != Some(exe.as_str()) {
                     if let Some(&prof) = profiles.get(&exe) {
                         if mode_override.is_none() { mode_idx = prof.mode_idx; }

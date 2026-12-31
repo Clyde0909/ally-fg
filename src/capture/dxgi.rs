@@ -25,7 +25,11 @@ impl Desktop {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
             if let Err(err) = self.output.AcquireNextFrame(0, &mut info, &mut resource) {
-                return if err.code() == DXGI_ERROR_WAIT_TIMEOUT { Ok(None) } else { Err(err) };
+                return if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
             }
             // Pointer-only updates have no new image. Release every successful acquisition.
             if let Some(r) = resource.filter(|_| info.AccumulatedFrames > 0) {
@@ -37,7 +41,7 @@ impl Desktop {
                         width: desc.Width,
                         height: desc.Height,
                         qpc: info.LastPresentTime,
-                        owner: self.output.clone(),
+                        owner: super::Owner::Desktop(self.output.clone()),
                     }));
                 }
             }
